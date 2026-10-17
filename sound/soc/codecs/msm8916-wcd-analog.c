@@ -194,6 +194,7 @@
 #define CDC_A_TX_1_2_TEST_CTL_2		(0xf163)
 #define CDC_A_TX_1_2_ATEST_CTL		(0xf164)
 #define CDC_A_TX_1_2_OPAMP_BIAS		(0xf165)
+#define CDC_A_TX_1_2_TXFE_CLKDIV		(0xf166)
 #define CDC_A_TX_3_EN			(0xf167)
 #define CDC_A_NCP_EN			(0xf180)
 #define CDC_A_NCP_CLK			(0xf181)
@@ -586,6 +587,7 @@ static int pm8916_wcd_analog_enable_adc(struct snd_soc_dapm_widget *w,
 		usleep_range(10000, 10010);
 		snd_soc_component_update_bits(component, adc_reg, 1 << init_bit_shift,
 				    1 << init_bit_shift);
+		snd_soc_component_update_bits(component, CDC_A_TX_1_2_TXFE_CLKDIV, 0xFF, 0x42);
 		switch (w->reg) {
 		case CDC_A_TX_1_EN:
 			snd_soc_component_update_bits(component, CDC_D_CDC_CONN_TX1_CTL,
@@ -1274,7 +1276,8 @@ static int pm8916_wcd_analog_parse_dt(struct device *dev,
 {
 	int rval;
 
-	if (of_property_read_bool(dev->of_node, "qcom,micbias1-ext-cap"))
+	/* SIRIUS-TRY: stock sirius has micbias1-ext-cap but pm660l.dtsi lacks it; force EXT to match stock */
+	if (1 || of_property_read_bool(dev->of_node, "qcom,micbias1-ext-cap"))
 		priv->micbias1_cap_mode = MICB_1_EN_EXT_BYP_CAP;
 	else
 		priv->micbias1_cap_mode = MICB_1_EN_NO_EXT_BYP_CAP;

@@ -32,6 +32,7 @@ struct sdm660_int_snd_data {
 	uint32_t pri_mi2s_clk_count;
 	uint32_t int0_mi2s_clk_count;
 	uint32_t int3_mi2s_clk_count;
+	uint32_t int_mclk0_clk_count;
 };
 
 static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
@@ -91,6 +92,13 @@ static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
 			snd_soc_dai_set_sysclk(cpu,
 				Q6AFE_LPASS_CLK_ID_INT0_MI2S_IBIT,
 				MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+		data->int_mclk0_clk_count++;
+		if (data->int_mclk0_clk_count == 1) {
+			int rc = snd_soc_dai_set_sysclk(cpu,
+				Q6AFE_LPASS_CLK_ID_INT_MCLK_0,
+				DEFAULT_INT_MCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+			dev_info(cpu->dev, "SIRIUS-MCLK INT_MCLK_0 on rc=%d cpu-id=%d", rc, cpu->id);
+		}
 
 		/*
 		 * Downstream specifies that the AFE is a clock consumer, but
@@ -106,6 +114,13 @@ static int snd_sdm660_int_startup(struct snd_pcm_substream *stream)
 			snd_soc_dai_set_sysclk(cpu,
 				Q6AFE_LPASS_CLK_ID_INT3_MI2S_IBIT,
 				MI2S_BCLK_RATE, SNDRV_PCM_STREAM_CAPTURE);
+		data->int_mclk0_clk_count++;
+		if (data->int_mclk0_clk_count == 1) {
+			int rc = snd_soc_dai_set_sysclk(cpu,
+				Q6AFE_LPASS_CLK_ID_INT_MCLK_0,
+				DEFAULT_INT_MCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+			dev_info(cpu->dev, "SIRIUS-MCLK INT_MCLK_0 on rc=%d cpu-id=%d", rc, cpu->id);
+		}
 
 		/*
 		 * Downstream specifies that the AFE is a clock consumer, but
@@ -156,6 +171,11 @@ static void snd_sdm660_int_shutdown(struct snd_pcm_substream *stream)
 			snd_soc_dai_set_sysclk(cpu,
 				Q6AFE_LPASS_CLK_ID_INT0_MI2S_IBIT,
 				0, SNDRV_PCM_STREAM_PLAYBACK);
+		data->int_mclk0_clk_count--;
+		if (data->int_mclk0_clk_count == 0)
+			snd_soc_dai_set_sysclk(cpu,
+				Q6AFE_LPASS_CLK_ID_INT_MCLK_0,
+				0, SNDRV_PCM_STREAM_PLAYBACK);
 
 		break;
 	case INT3_MI2S_TX:
@@ -164,6 +184,11 @@ static void snd_sdm660_int_shutdown(struct snd_pcm_substream *stream)
 			snd_soc_dai_set_sysclk(cpu,
 				Q6AFE_LPASS_CLK_ID_INT3_MI2S_IBIT,
 				0, SNDRV_PCM_STREAM_CAPTURE);
+		data->int_mclk0_clk_count--;
+		if (data->int_mclk0_clk_count == 0)
+			snd_soc_dai_set_sysclk(cpu,
+				Q6AFE_LPASS_CLK_ID_INT_MCLK_0,
+				0, SNDRV_PCM_STREAM_PLAYBACK);
 
 		break;
 	default:
