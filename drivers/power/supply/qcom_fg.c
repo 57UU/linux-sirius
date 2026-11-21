@@ -928,6 +928,8 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
+		if (chip->num_profiles && !chip->profile_loaded)
+			return -EAGAIN;
 		ret = chip->ops->get_capacity(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -1236,7 +1238,7 @@ static void qcom_fg_profile_load_work(struct work_struct *work)
 				chip->profiles[idx].data, PROFILE_LEN);
 	if (ret) {
 		dev_err(chip->dev, "failed to load battery profile: %d\n", ret);
-		return;
+		goto out;
 	}
 
 	integrity = PROFILE_LOAD_BIT | HLOS_RESTART_BIT;
@@ -1244,14 +1246,14 @@ static void qcom_fg_profile_load_work(struct work_struct *work)
 				PROFILE_INTEGRITY_OFFSET, &integrity, 1);
 	if (ret) {
 		dev_err(chip->dev, "failed to set profile integrity: %d\n", ret);
-		return;
+		goto out;
 	}
 
 	ret = qcom_fg_masked_write(chip, BATT_SOC_RESTART, RESTART_GO_BIT,
 				   RESTART_GO_BIT);
 	if (ret) {
 		dev_err(chip->dev, "failed to restart FG: %d\n", ret);
-		return;
+		goto out;
 	}
 
 	for (i = 0; i < 100; i++) {
@@ -1261,8 +1263,9 @@ static void qcom_fg_profile_load_work(struct work_struct *work)
 		msleep(50);
 	}
 
-	chip->profile_loaded = true;
 	dev_info(chip->dev, "battery profile loaded\n");
+out:
+	chip->profile_loaded = true;
 	power_supply_changed(chip->batt_psy);
 }
 
