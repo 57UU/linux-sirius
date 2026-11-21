@@ -162,8 +162,7 @@
 		model = "Xiaomi Mi 8 SE";
 
 		pinctrl-names = "default";
-		/* cdc_pdm_default needs gpio18-20 (slimbus), taken by camera CCI on sirius; speaker/headset via TDM+tas2552 do not need it */
-		pinctrl-0 = <&pri_tdm_default>;
+		pinctrl-0 = <&cdc_pdm_default>, <&pri_tdm_default>;
 
 		audio-routing = "Analog PDM_RX1", "Digital PDM_RX1",
 			"Analog PDM_RX2", "Digital PDM_RX2",
@@ -848,6 +847,10 @@
 	qcom,mbhc-vthreshold-low = <75 150 237 437 437>;
 	qcom,mbhc-vthreshold-high = <75 150 237 437 437>;
 
+	qcom,micbias-lvl = <2500>;
+	qcom,micbias1-ext-cap;
+	qcom,micbias2-ext-cap;
+
 	status = "okay";
 };
 
@@ -862,19 +865,14 @@
 	status = "okay";
 };
 
-/*
- * LPI TLMM must stay disabled: APPS access to the LPASS LPI block hangs
- * sirius even with the q6afecc macro/dcodec vote clocks and an active
- * ADSP audio stream (verified three times).  The PM660L PDM mic pins
- * therefore cannot be muxed from Linux with the mainline LPI driver.
- */
-//&lpi_tlmm {
-//	status = "okay";
-//
-//	clocks = <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-//		 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
-//	clock-names = "core", "audio";
-//};
+&lpi_tlmm {
+	/* sensor gpios are protected */
+	gpio-reserved-ranges = <0 8>, <12 6>;
+	clocks = <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+	clock-names = "core", "audio";
+	status = "okay";
+};
 
 &q6afedai {
 	dai@19 {
