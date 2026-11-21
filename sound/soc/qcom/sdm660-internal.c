@@ -4,9 +4,11 @@
  * Copyright (c) 2023, Richard Acayan. All rights reserved.
  */
 
+#include <linux/extcon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/workqueue.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/jack.h>
@@ -28,6 +30,9 @@
 struct sdm660_int_snd_data {
 	struct snd_soc_jack jack;
 	bool jack_setup;
+	struct extcon_dev *jack_edev;
+	struct notifier_block jack_nb;
+	struct work_struct jack_work;
 	uint32_t sec_tdm_clk_count;
 	uint32_t pri_mi2s_clk_count;
 	uint32_t int0_mi2s_clk_count;
@@ -253,6 +258,34 @@ static void sdm660_int_jack_free(struct snd_jack *jack)
 	snd_soc_component_set_jack(component, NULL, NULL);
 }
 
+static void sdm660_int_jack_work(struct work_struct *work)
+{
+	struct sdm660_int_snd_data *data =
+		container_of(work, struct sdm660_int_snd_data, jack_work);
+	int state = extcon_get_state(data->jack_edev, EXTCON_JACK_HEADPHONE);
+
+	snd_soc_jack_report(&data->jack,
+			    state > 0 ? SND_JACK_HEADPHONE : 0,
+			    SND_JACK_HEADSET);
+}
+
+static int sdm660_int_jack_notify(struct notifier_block *nb,
+				  unsigned long event, void *ptr)
+{
+	struct sdm660_int_snd_data *data =
+		container_of(nb, struct sdm660_int_snd_data, jack_nb);
+
+	schedule_work(&data->jack_work);
+	return NOTIFY_OK;
+}
+
+static void sdm660_int_jack_work_cancel(void *ptr)
+{
+	struct work_struct *work = ptr;
+
+	cancel_work_sync(work);
+}
+
 static int sdm660_int_dai_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct snd_soc_card *card = rtd->card;
@@ -280,6 +313,24 @@ static int sdm660_int_dai_init(struct snd_soc_pcm_runtime *rtd)
 
 	switch (cpu->id) {
 	case INT0_MI2S_RX:
+		if (data->jack_edev) {
+			if (!data->jack_nb.notifier_call) {
+				data->jack_nb.notifier_call = sdm660_int_jack_notify;
+				ret = devm_extcon_register_notifier(card->dev,
+						data->jack_edev,
+						EXTCON_JACK_HEADPHONE,
+						&data->jack_nb);
+				if (ret < 0) {
+					dev_err(card->dev,
+						"could not register jack extcon: %d\n",
+						ret);
+					return ret;
+				}
+				schedule_work(&data->jack_work);
+			}
+			break;
+		}
+
 		jack = data->jack.jack;
 
 		jack->private_data = codec->component;
@@ -339,6 +390,19 @@ static int snd_sdm660_int_probe(struct platform_device *pdev)
 	card->num_dapm_widgets = ARRAY_SIZE(snd_sdm660_int_dapm_widgets);
 	card->dev = dev;
 	card->owner = THIS_MODULE;
+
+	if (of_property_present(dev->of_node, "extcon")) {
+		data->jack_edev = extcon_get_edev_by_phandle(dev, 0);
+		if (IS_ERR(data->jack_edev))
+			return dev_err_probe(dev, PTR_ERR(data->jack_edev),
+					     "failed to get jack extcon\n");
+
+		INIT_WORK(&data->jack_work, sdm660_int_jack_work);
+		ret = devm_add_action_or_reset(dev, sdm660_int_jack_work_cancel,
+					       &data->jack_work);
+		if (ret)
+			return ret;
+	}
 
 	dev_info(dev, "SIRIUS-DBG probe entered\n");
 	ret = qcom_snd_parse_of(card);

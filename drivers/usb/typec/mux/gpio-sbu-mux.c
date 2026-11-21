@@ -4,6 +4,7 @@
  */
 
 #include <linux/device.h>
+#include <linux/extcon-provider.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/gpio/consumer.h>
@@ -11,16 +12,23 @@
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 
+static const unsigned int gpio_sbu_mux_extcon_cable[] = {
+	EXTCON_JACK_HEADPHONE,
+	EXTCON_NONE,
+};
+
 struct gpio_sbu_mux {
 	struct gpio_desc *enable_gpio;
 	struct gpio_desc *select_gpio;
 
 	struct typec_switch_dev *sw;
 	struct typec_mux_dev *mux;
+	struct extcon_dev *edev;
 
-	struct mutex lock; /* protect enabled and swapped */
+	struct mutex lock; /* protect enabled, swapped and audio_attached */
 	bool enabled;
 	bool swapped;
+	bool audio_attached;
 };
 
 static int gpio_sbu_switch_set(struct typec_switch_dev *sw,
@@ -29,6 +37,7 @@ static int gpio_sbu_switch_set(struct typec_switch_dev *sw,
 	struct gpio_sbu_mux *sbu_mux = typec_switch_get_drvdata(sw);
 	bool enabled;
 	bool swapped;
+	bool notify_detach = false;
 
 	mutex_lock(&sbu_mux->lock);
 
@@ -38,6 +47,10 @@ static int gpio_sbu_switch_set(struct typec_switch_dev *sw,
 	switch (orientation) {
 	case TYPEC_ORIENTATION_NONE:
 		enabled = false;
+		if (sbu_mux->audio_attached) {
+			sbu_mux->audio_attached = false;
+			notify_detach = true;
+		}
 		break;
 	case TYPEC_ORIENTATION_NORMAL:
 		swapped = false;
@@ -58,6 +71,9 @@ static int gpio_sbu_switch_set(struct typec_switch_dev *sw,
 
 	mutex_unlock(&sbu_mux->lock);
 
+	if (notify_detach)
+		extcon_set_state_sync(sbu_mux->edev, EXTCON_JACK_HEADPHONE, 0);
+
 	return 0;
 }
 
@@ -65,29 +81,44 @@ static int gpio_sbu_mux_set(struct typec_mux_dev *mux,
 			    struct typec_mux_state *state)
 {
 	struct gpio_sbu_mux *sbu_mux = typec_mux_get_drvdata(mux);
+	bool audio;
+	bool audio_changed;
 
 	if (!sbu_mux->enable_gpio)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&sbu_mux->lock);
 
-	switch (state->mode) {
-	case TYPEC_STATE_SAFE:
-	case TYPEC_STATE_USB:
-		sbu_mux->enabled = false;
-		break;
-	case TYPEC_DP_STATE_C:
-	case TYPEC_DP_STATE_D:
-	case TYPEC_DP_STATE_E:
+	audio = !state->alt && state->mode == TYPEC_MODE_AUDIO;
+	if (audio) {
 		sbu_mux->enabled = true;
-		break;
-	default:
-		break;
+		gpiod_set_value_cansleep(sbu_mux->select_gpio, 1);
+	} else {
+		switch (state->mode) {
+		case TYPEC_STATE_SAFE:
+		case TYPEC_STATE_USB:
+			sbu_mux->enabled = false;
+			gpiod_set_value_cansleep(sbu_mux->select_gpio, sbu_mux->swapped);
+			break;
+		case TYPEC_DP_STATE_C:
+		case TYPEC_DP_STATE_D:
+		case TYPEC_DP_STATE_E:
+			sbu_mux->enabled = true;
+			break;
+		default:
+			break;
+		}
 	}
+
+	audio_changed = (audio != sbu_mux->audio_attached);
+	sbu_mux->audio_attached = audio;
 
 	gpiod_set_value_cansleep(sbu_mux->enable_gpio, sbu_mux->enabled);
 
 	mutex_unlock(&sbu_mux->lock);
+
+	if (audio_changed)
+		extcon_set_state_sync(sbu_mux->edev, EXTCON_JACK_HEADPHONE, audio);
 
 	return 0;
 }
@@ -98,12 +129,21 @@ static int gpio_sbu_mux_probe(struct platform_device *pdev)
 	struct typec_mux_desc mux_desc = { };
 	struct device *dev = &pdev->dev;
 	struct gpio_sbu_mux *sbu_mux;
+	int ret;
 
 	sbu_mux = devm_kzalloc(dev, sizeof(*sbu_mux), GFP_KERNEL);
 	if (!sbu_mux)
 		return -ENOMEM;
 
 	mutex_init(&sbu_mux->lock);
+
+	sbu_mux->edev = devm_extcon_dev_allocate(dev, gpio_sbu_mux_extcon_cable);
+	if (IS_ERR(sbu_mux->edev))
+		return PTR_ERR(sbu_mux->edev);
+
+	ret = devm_extcon_dev_register(dev, sbu_mux->edev);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "failed to register extcon\n");
 
 	sbu_mux->enable_gpio = devm_gpiod_get_optional(dev, "enable",
 						       GPIOD_OUT_LOW);

@@ -213,6 +213,29 @@ static int smb2_typec_get_vbus(struct tcpc_dev *tcpc)
 	return chip->vbus_on;
 }
 
+static inline bool smb2_typec_is_audio_accessory(unsigned int stat2,
+						 unsigned int stat4)
+{
+	/*
+	 * PM660 sets DFP_RA_RA in STATUS_2 with UFP_DFP_MODE_STATUS in STATUS_4
+	 * when both CC pins see Ra, or DFP_RA_OPEN in STATUS_2 (with STATUS_4
+	 * unlatched and no Rd present) when a passive audio adapter only makes
+	 * Ra contact on one CC line in a given orientation.
+	 */
+	if ((stat4 & UFP_DFP_MODE_STATUS) && (stat2 & DFP_RA_RA))
+		return true;
+	if (!(stat4 & CC_ATTACHED) && !(stat2 & DFP_TYPEC_MASK) &&
+	    (stat2 & DFP_RA_OPEN))
+		return true;
+	return false;
+}
+
+static inline bool smb2_typec_is_attached(unsigned int stat2, unsigned int stat4)
+{
+	return (stat4 & CC_ATTACHED) ||
+	       smb2_typec_is_audio_accessory(stat2, stat4);
+}
+
 static int smb2_typec_get_cc(struct tcpc_dev *tcpc,
 			     enum typec_cc_status *cc1,
 			     enum typec_cc_status *cc2)
@@ -237,7 +260,7 @@ static int smb2_typec_get_cc(struct tcpc_dev *tcpc,
 	if (ret)
 		return ret;
 
-	if (!(stat4 & CC_ATTACHED)) {
+	if (!smb2_typec_is_attached(stat2, stat4)) {
 		if (chip->attached && time_before(jiffies, chip->hold_until)) {
 			/* Transient dropout of a latched attach: keep the state
 			 * and re-sample when the hold expires, so a real
@@ -252,6 +275,12 @@ static int smb2_typec_get_cc(struct tcpc_dev *tcpc,
 
 		chip->attached = false;
 		return 0;
+	}
+
+	if (smb2_typec_is_audio_accessory(stat2, stat4)) {
+		*cc1 = TYPEC_CC_RA;
+		*cc2 = TYPEC_CC_RA;
+		goto done;
 	}
 
 	chip->cc2_active = !!(stat4 & CC_ORIENTATION_CC2);
@@ -316,6 +345,7 @@ static int smb2_typec_get_cc(struct tcpc_dev *tcpc,
 		}
 	}
 
+done:
 	chip->last_cc1 = *cc1;
 	chip->last_cc2 = *cc2;
 	chip->attached = true;
@@ -327,7 +357,7 @@ static int smb2_typec_get_cc(struct tcpc_dev *tcpc,
 static int smb2_typec_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
 {
 	struct smb2_typec *chip = tcpc_to_smb2(tcpc);
-	unsigned int role, stat4;
+	unsigned int role, stat2, stat4;
 	int ret;
 
 	switch (cc) {
@@ -352,7 +382,15 @@ static int smb2_typec_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
 	if (ret)
 		return ret;
 
-	if ((stat4 & CC_ATTACHED) && role != TYPEC_DISABLE_CMD) {
+	ret = smb2_typec_read(chip, USBIN_TYPE_C_STATUS_2, &stat2);
+	if (ret)
+		return ret;
+
+	if (smb2_typec_is_audio_accessory(stat2, stat4) &&
+	    role != TYPEC_DISABLE_CMD)
+		return 0;
+
+	if (smb2_typec_is_attached(stat2, stat4) && role != TYPEC_DISABLE_CMD) {
 		bool src = !!(stat4 & UFP_DFP_MODE_STATUS);
 
 		if ((role == DFP_EN_CMD && src) || (role == UFP_EN_CMD && !src))
@@ -549,11 +587,12 @@ static void smb2_typec_detach_check(struct work_struct *work)
 {
 	struct smb2_typec *chip = container_of(work, struct smb2_typec,
 					       detach_check.work);
-	unsigned int stat4;
+	unsigned int stat2, stat4;
 
 	/* Still attached?  Then the dropout was transient, nothing to do. */
 	if (!smb2_typec_read(chip, USBIN_TYPE_C_STATUS_4, &stat4) &&
-	    (stat4 & CC_ATTACHED))
+	    !smb2_typec_read(chip, USBIN_TYPE_C_STATUS_2, &stat2) &&
+	    smb2_typec_is_attached(stat2, stat4))
 		return;
 
 	tcpm_cc_change(chip->tcpm_port);
