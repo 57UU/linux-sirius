@@ -586,6 +586,8 @@ static inline int smb_get_current_limit(struct smb_chip *chip,
 static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 {
 	unsigned char val_raw;
+	unsigned int icl_opt;
+	int rc;
 
 	if (val > 4800000) {
 		dev_err(chip->dev,
@@ -594,8 +596,26 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 	}
 	val_raw = val / CURRENT_SCALE_FACTOR;
 
-	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
-			    val_raw);
+	icl_opt = val > 500000 ? USBIN_MODE_CHG_BIT :
+		  (val > 100000 ? USB51_MODE_BIT : 0);
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
+				USB51_MODE_BIT | USBIN_MODE_CHG_BIT, icl_opt);
+	if (rc < 0)
+		return rc;
+
+	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
+				ICL_OVERRIDE_AFTER_APSD_BIT,
+				ICL_OVERRIDE_AFTER_APSD_BIT);
+	if (rc < 0)
+		return rc;
+
+	rc = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+			  val_raw);
+	if (rc < 0)
+		return rc;
+
+	return regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
+				  ICL_OVERRIDE_BIT, ICL_OVERRIDE_BIT);
 }
 
 static void smb_status_change_work(struct work_struct *work)
@@ -659,11 +679,10 @@ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 			     int *val)
 {
 	int rc;
-	union power_supply_propval status;
+	int usb_online = 0;
 
-	rc = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_STATUS,
-				       &status);
-	if (rc < 0 || status.intval != POWER_SUPPLY_STATUS_CHARGING) {
+	rc = smb_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0 || !usb_online) {
 		*val = 0;
 		return 0;
 	}
@@ -673,7 +692,13 @@ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 		return PTR_ERR(chan);
 	}
 
-	return iio_read_channel_processed(chan, val);
+	rc = iio_read_channel_processed(chan, val);
+	if (rc == -ENODATA) {
+		*val = 0;
+		return 0;
+	}
+
+	return rc;
 }
 
 static int smb_get_prop_health(struct smb_chip *chip, int *val)

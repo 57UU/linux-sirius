@@ -37,12 +37,20 @@
 #define USBIN_TYPE_C_STATUS_2		0x0c
 #define USBIN_TYPE_C_STATUS_4		0x0e
 #define USBIN_INT_RT_STS		0x10
+#define USBIN_CMD_APSD			0x41
 #define USBIN_TYPE_C_CFG		0x58
 #define USBIN_TYPE_C_CFG_2		0x59
 #define USBIN_TYPE_C_CFG_3		0x5a
+#define USBIN_LOAD_CFG			0x65
+#define USBIN_ICL_OPTIONS		0x66
 #define USBIN_TYPE_C_INTRPT_ENB		0x67
 #define USBIN_TYPE_C_SW_CTRL		0x68
 #define USBIN_CURRENT_LIMIT_CFG		0x70
+
+#define ICL_OVERRIDE_BIT		BIT(1)
+#define ICL_OVERRIDE_AFTER_APSD_BIT	BIT(4)
+#define USB51_MODE_BIT			BIT(1)
+#define USBIN_MODE_CHG_BIT		BIT(0)
 
 /* TYPE_C_STATUS_1: sink (UFP) view, the partner's Rp is decoded here */
 #define UFP_TYPEC_MASK			GENMASK(7, 5)
@@ -460,7 +468,8 @@ static int smb2_typec_set_current_limit(struct tcpc_dev *tcpc, u32 max_ma,
 					u32 mv)
 {
 	struct smb2_typec *chip = tcpc_to_smb2(tcpc);
-	unsigned int raw;
+	unsigned int raw, icl_opt;
+	int ret;
 
 	/*
 	 * TCPM works the contract out (Rp current or PD PDO) and tells us here;
@@ -479,8 +488,31 @@ static int smb2_typec_set_current_limit(struct tcpc_dev *tcpc, u32 max_ma,
 
 	dev_dbg(chip->dev, "input current limit %u mA @ %u mV\n", max_ma, mv);
 
-	return regmap_write(chip->regmap,
-			    chip->base + USBIN_CURRENT_LIMIT_CFG, raw);
+	/*
+	 * Ensure HC mode is selected when > 500 mA and override APSD's default
+	 * 500 mA SDP limit so USBIN_CURRENT_LIMIT_CFG actually takes effect.
+	 */
+	icl_opt = max_ma > 500 ? USBIN_MODE_CHG_BIT :
+		  (max_ma > 100 ? USB51_MODE_BIT : 0);
+	ret = regmap_update_bits(chip->regmap,
+				 chip->base + USBIN_ICL_OPTIONS,
+				 USB51_MODE_BIT | USBIN_MODE_CHG_BIT, icl_opt);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
+				 ICL_OVERRIDE_AFTER_APSD_BIT,
+				 ICL_OVERRIDE_AFTER_APSD_BIT);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(chip->regmap,
+			   chip->base + USBIN_CURRENT_LIMIT_CFG, raw);
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_APSD,
+				  ICL_OVERRIDE_BIT, ICL_OVERRIDE_BIT);
 }
 
 static int smb2_typec_set_vbus(struct tcpc_dev *tcpc, bool on, bool charge)
