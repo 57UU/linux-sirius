@@ -103,6 +103,13 @@
 			no-map;
 		};
 
+		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
+			alloc-ranges = <0 0x80000000 0 0x80000000>;
+			alignment = <0 0x400000>;
+			size = <0 0x800000>;
+			no-map;
+		};
+
 		ipa_fw_mem: ipa-fw@97600000 {
 			reg = <0 0x97600000 0 0x10000>;
 			no-map;
@@ -1394,6 +1401,13 @@
 &adsp_pas {
 	status = "okay";
 	firmware-name = "qcom/sdm710/pyxis/adsp.mbn";
+
+	glink-edge {
+		fastrpc {
+			memory-region = <&adsp_rpc_remote_heap_mem>;
+			qcom,vmids = <QCOM_SCM_VMID_LPASS QCOM_SCM_VMID_ADSP_HEAP>;
+		};
+	};
 };
 
 &cdsp_pas {
