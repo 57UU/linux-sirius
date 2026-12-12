@@ -483,6 +483,15 @@ static int venus_probe(struct platform_device *pdev)
 
 	dma_set_max_seg_size(dev, UINT_MAX);
 
+	/* The empty STOP input has no payload and can share a read-only
+	 * backing page across sessions. Keep it mapped until device removal.
+	 */
+	if (IS_V4(core) && of_machine_is_compatible("qcom,sdm670") &&
+	    !dmam_alloc_coherent(dev, PAGE_SIZE, &core->eos_addr, GFP_KERNEL)) {
+		ret = -ENOMEM;
+		goto err_unresv_iova_region;
+	}
+
 	INIT_LIST_HEAD(&core->instances);
 	mutex_init(&core->lock);
 	INIT_DELAYED_WORK(&core->work, venus_sys_error_handler);

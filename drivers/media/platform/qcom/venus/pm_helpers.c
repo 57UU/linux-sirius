@@ -8,6 +8,7 @@
 #include <linux/interconnect.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
@@ -763,7 +764,13 @@ min_loaded_core(struct venus_inst *inst, u32 *min_coreid, u32 *min_load, bool lo
 			VIDC_CORE_ID_1 : VIDC_CORE_ID_2;
 	*min_load = min(core1_load, core2_load);
 
-	if (cores_max < VIDC_CORE_ID_2 || core->res->vcodec_num < 2) {
+	/*
+	 * SDM670/710 uses the SDM845 v2 binding, but its firmware rejects
+	 * VIDEOCORES_USAGE for core 2. Share core 1 and account for the
+	 * existing sessions when checking the available clock budget.
+	 */
+	if (cores_max < VIDC_CORE_ID_2 || core->res->vcodec_num < 2 ||
+	    of_machine_is_compatible("qcom,sdm670")) {
 		*min_coreid = VIDC_CORE_ID_1;
 		*min_load = core1_load;
 	}
@@ -823,6 +830,8 @@ static int decide_core(struct venus_inst *inst)
 		cu.video_core_enable_mask = min_lp_coreid;
 		move_core_to_power_save_mode(core, min_lp_coreid);
 	} else {
+		if (min_lp_load && cur_inst_lp_load <= max_freq)
+			return -EBUSY;
 		dev_warn(core->dev, "HW can't support this load");
 		return -EINVAL;
 	}
