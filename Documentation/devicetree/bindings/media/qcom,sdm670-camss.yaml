@@ -74,6 +74,14 @@ properties:
       - const: vfe_lite
       - const: vfe_lite_cphy_rx
 
+  interconnects:
+    maxItems: 2
+
+  interconnect-names:
+    items:
+      - const: hf_0
+      - const: hf_1
+
   iommus:
     maxItems: 4
 
@@ -88,6 +96,9 @@ properties:
       - const: ife0
       - const: ife1
       - const: top
+
+  refgen-supply:
+    description: Shared reference generator for the CSI PHYs.
 
   vdda-phy-supply:
     description:
@@ -178,9 +189,12 @@ required:
   - interrupt-names
   - clocks
   - clock-names
+  - interconnects
+  - interconnect-names
   - iommus
   - power-domains
   - power-domain-names
+  - refgen-supply
   - vdda-phy-supply
   - vdda-pll-supply
 
@@ -190,6 +204,7 @@ examples:
   - |
     #include <dt-bindings/clock/qcom,camcc-sdm845.h>
     #include <dt-bindings/clock/qcom,gcc-sdm845.h>
+    #include <dt-bindings/interconnect/qcom,sdm670-rpmh.h>
     #include <dt-bindings/interrupt-controller/arm-gic.h>
 
     soc {
@@ -282,6 +297,10 @@ examples:
                           "vfe_lite",
                           "vfe_lite_cphy_rx";
 
+            interconnects = <&mmss_noc MASTER_CAMNOC_HF0 0 &mem_noc SLAVE_EBI_CH0 0>,
+                            <&mmss_noc MASTER_CAMNOC_HF1 0 &mem_noc SLAVE_EBI_CH0 0>;
+            interconnect-names = "hf_0", "hf_1";
+
             iommus = <&apps_smmu 0x808 0x0>,
                      <&apps_smmu 0x810 0x8>,
                      <&apps_smmu 0xc08 0x0>,
@@ -294,6 +313,7 @@ examples:
                                  "ife1",
                                  "top";
 
+            refgen-supply = <&refgen>;
             vdda-phy-supply = <&vreg_l1a_1p225>;
             vdda-pll-supply = <&vreg_l8a_1p8>;
 

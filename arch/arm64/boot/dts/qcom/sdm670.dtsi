@@ -2671,6 +2671,10 @@
 				      "vfe_lite",
 				      "vfe_lite_cphy_rx";
 
+			interconnects = <&mmss_noc MASTER_CAMNOC_HF0 0 &mem_noc SLAVE_EBI_CH0 0>,
+					<&mmss_noc MASTER_CAMNOC_HF1 0 &mem_noc SLAVE_EBI_CH0 0>;
+			interconnect-names = "hf_0", "hf_1";
+
 			iommus = <&apps_smmu 0x808 0x0>,
 				 <&apps_smmu 0x810 0x8>,
 				 <&apps_smmu 0xc08 0x0>,
@@ -2682,6 +2686,8 @@
 			power-domain-names = "ife0",
 					     "ife1",
 					     "top";
+
+			refgen-supply = <&refgen>;
 
 			status = "disabled";
 

@@ -1068,7 +1068,8 @@ static const struct camss_subdev_resources csiphy_res_670[] = {
 	{
 		.regulators = {
 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
+			{ .supply = "vdda-pll", .init_load_uA = 13900 },
+			{ .supply = "refgen" }
 		},
 		.clock = { "soc_ahb", "cpas_ahb",
 			   "csiphy0", "csiphy0_timer" },
@@ -1089,7 +1090,8 @@ static const struct camss_subdev_resources csiphy_res_670[] = {
 	{
 		.regulators = {
 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
+			{ .supply = "vdda-pll", .init_load_uA = 13900 },
+			{ .supply = "refgen" }
 		},
 		.clock = { "soc_ahb", "cpas_ahb",
 			   "csiphy1", "csiphy1_timer" },
@@ -1110,7 +1112,8 @@ static const struct camss_subdev_resources csiphy_res_670[] = {
 	{
 		.regulators = {
 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
+			{ .supply = "vdda-pll", .init_load_uA = 13900 },
+			{ .supply = "refgen" }
 		},
 		.clock = { "soc_ahb", "cpas_ahb",
 			   "csiphy2", "csiphy2_timer" },
@@ -1128,6 +1131,7 @@ static const struct camss_subdev_resources csiphy_res_670[] = {
 	}
 };
 
+/* The parent VFE selects its own clock rate before CSID powers up. */
 static const struct camss_subdev_resources csid_res_670[] = {
 	/* CSID0 */
 	{
@@ -1136,7 +1140,7 @@ static const struct camss_subdev_resources csid_res_670[] = {
 			   "vfe0_cphy_rx", "csi0" },
 		.clock_rate = { { 0 },
 				{ 0 },
-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
+				{ 0 },
 				{ 384000000 },
 				{ 19200000, 75000000, 384000000, 538666667 } },
 		.reg = { "csid0" },
@@ -1155,7 +1159,7 @@ static const struct camss_subdev_resources csid_res_670[] = {
 			   "vfe1_cphy_rx", "csi1" },
 		.clock_rate = { { 0 },
 				{ 0 },
-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
+				{ 0 },
 				{ 384000000 },
 				{ 19200000, 75000000, 384000000, 538666667 } },
 		.reg = { "csid1" },
@@ -1174,7 +1178,7 @@ static const struct camss_subdev_resources csid_res_670[] = {
 			   "vfe_lite_cphy_rx", "csi2" },
 		.clock_rate = { { 0 },
 				{ 0 },
-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
+				{ 0 },
 				{ 384000000 },
 				{ 19200000, 75000000, 384000000, 538666667 } },
 		.reg = { "csid2" },
@@ -1252,6 +1256,18 @@ static const struct camss_subdev_resources vfe_res_670[] = {
 			.formats_pix = &vfe_formats_pix_845
 		}
 	}
+};
+
+/* Shared by the two full IFEs. The interconnect aggregates peak votes by max. */
+static const struct resources_icc icc_res_670[] = {
+	{
+		.name = "hf_0",
+		.icc_bw_tbl.peak = MBps_to_icc(1000),
+	},
+	{
+		.name = "hf_1",
+		.icc_bw_tbl.peak = MBps_to_icc(1000),
+	},
 };
 
 static const struct camss_subdev_resources csiphy_res_845[] = {
@@ -5618,6 +5634,8 @@ static const struct camss_resources sdm670_resources = {
 	.csiphy_res = csiphy_res_670,
 	.csid_res = csid_res_670,
 	.vfe_res = vfe_res_670,
+	.icc_res = icc_res_670,
+	.icc_path_num = ARRAY_SIZE(icc_res_670),
 	.csiphy_num = ARRAY_SIZE(csiphy_res_670),
 	.csid_num = ARRAY_SIZE(csid_res_670),
 	.vfe_num = ARRAY_SIZE(vfe_res_670),
