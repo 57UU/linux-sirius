@@ -314,6 +314,8 @@
 		select-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
 		mode-switch;
 		orientation-switch;
+		/* TCPM consumes the switches after the mux has registered them. */
+		post-init-providers = <&pm660_connector>;
 
 		port {
 			usb_sbu_mux_ep: endpoint {
@@ -1355,6 +1357,8 @@
 	 */
 	usb-role-switch;
 	role-switch-default-mode = "peripheral";
+	/* DWC3 registers the role switch before TCPM can acquire it. */
+	post-init-providers = <&pm660_connector>;
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
 	maximum-speed = "high-speed";
@@ -1370,6 +1374,7 @@
 			reg = <0>;
 
 			usb_1_dwc3_hs_out: endpoint {
+				remote-endpoint = <&pm660_typec_hs>;
 			};
 		};
 	};
@@ -1406,7 +1411,7 @@
 
 	vdd-pdphy-supply = <&vreg_l7b_3p125>;
 
-	connector {
+	pm660_connector: connector {
 		compatible = "usb-c-connector";
 		label = "USB-C";
 		power-role = "dual";
