@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #include "../frame.h"
 #include <linux/sirius_bps.h>
 
@@ -45,6 +46,7 @@ static void geometry(u32 w, u32 h, u32 n, u32 stripes, u32 cdm)
 	assert(select_format(&fmt, w, h, 0) == -EINVAL);
 	assert(select_format(&fmt, w, h - 1, 1) == -EINVAL);
 	assert(!select_format(&fmt, w, h, n));
+	assert(fmt.mode->cdm_bytes == cdm && stripes <= MAX_STRIPES);
 	assert(fmt.raw_stride % 64 == 0 && fmt.raw_stride >= w * 5 / 4);
 	assert(fmt.raw_bytes < P010_BASE - RAW_BASE);
 	assert(fmt.p010_bytes == w*h*3 && fmt.y_bytes == w*h*2);
@@ -83,7 +85,13 @@ static void geometry(u32 w, u32 h, u32 n, u32 stripes, u32 cdm)
 	raw_pattern(raw, &fmt, false);
 	assert(raw[0] == 16 && raw[80] == 40);
 	raw_pattern(raw, &fmt, true);
-	assert(raw[0] == 208 && raw[1] == 16 && raw[fmt.raw_stride] == 16);
+	if (w == 2592 || w == 5184) {
+		assert(cfg->image[BPS_INPUT_IMAGE].info.bayer_order == FIRST_PIXEL_GR);
+		assert(raw[0] == 16 && raw[1] == 16 && raw[fmt.raw_stride] == 208);
+	} else {
+		assert(cfg->image[BPS_INPUT_IMAGE].info.bayer_order == FIRST_PIXEL_B);
+		assert(raw[0] == 208 && raw[1] == 16 && raw[fmt.raw_stride] == 16);
+	}
 	setup_config(config, HFI_IPEBPS_HANDLE_TYPE_IPE_RT, &fmt);
 	struct sdm_ipe_config *ipe = (void *)config;
 	assert(ipe->image[IPE_OUTPUT_IMAGE_DISPLAY].plane[0].buf_stride == w);
@@ -121,6 +129,9 @@ int main(int argc, char **argv)
 	geometry(640, 480, 8, 2, 17216);
 	geometry(2016, 1512, 4, 6, 41216);
 	geometry(4032, 3024, 1, 12, 77216);
+	geometry(2592, 1944, 1, 8, 53216);
+	geometry(2592, 1940, 1, 8, 53216);
+	geometry(5184, 3880, 1, 15, 95200);
 	if (argc == 2) {
 		FILE *f = fopen(argv[1], "rb");
 		assert(f);

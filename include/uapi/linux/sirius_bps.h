@@ -5,7 +5,10 @@
 #include <linux/types.h>
 
 /* Synchronous. Both pointers are CPU virtual addresses in this process.
- * Input: consecutive BGGR MIPI RAW10 frames, stride ceil(width*5/4,64).
+ * Both ioctls take MIPI RAW10. Bayer order is fixed by the supported size:
+ * BGGR for 640x480, 2016x1512 and 4032x3024, GRBG for the Samsung modes
+ * 2592x1944, 2592x1940 and 5184x3880 (one frame per request).
+ * Pointer input uses consecutive frames, stride ceil(width*5/4,64).
  * Output: consecutive full-range P010 frames, stride width*2, UV after Y.
  * No register lists, firmware addresses or user-supplied IOVAs.
  */

@@ -7,16 +7,39 @@
 #define SIRIUS_IMAGES_H
 #include "protocol.h"
 /* Tested geometries, no arbitrary crop/stride from the caller. */
+static const struct bps_mode {
+	const char *test;
+	u32 width, height, max_frames, stripes, cdm_bytes;
+	enum hfi_ipe_bayer_pixel_order order;
+} bps_modes[] = {
+	{ "frame",         640,  480, 8,  2, 17216, FIRST_PIXEL_B },
+	{ "binned",       2016, 1512, 4,  6, 41216, FIRST_PIXEL_B },
+	{ "full",         4032, 3024, 1, 12, 77216, FIRST_PIXEL_B },
+	{ "aux",          2592, 1944, 1,  8, 53216, FIRST_PIXEL_GR },
+	{ "front-binned", 2592, 1940, 1,  8, 53216, FIRST_PIXEL_GR },
+	{ "front",        5184, 3880, 1, 15, 95200, FIRST_PIXEL_GR },
+};
+
 struct bps_format {
 	u32 width, height, raw_stride, raw_bytes, y_bytes, p010_bytes;
+	const struct bps_mode *mode;
 };
 
 static inline int select_format(struct bps_format *fmt, u32 w, u32 h, u32 n)
 {
-	if (!n || !((w == 640 && h == 480 && n <= 8) ||
-		    (w == 2016 && h == 1512 && n <= 4) ||
-		    (w == 4032 && h == 3024 && n == 1)))
+	const struct bps_mode *mode = NULL;
+
+	/* Each supported native size uniquely identifies its Bayer order. */
+	for (u32 i = 0; i < ARRAY_SIZE(bps_modes); ++i) {
+		if (w == bps_modes[i].width && h == bps_modes[i].height) {
+			mode = &bps_modes[i];
+			break;
+		}
+	}
+	if (!mode || !n || n > mode->max_frames)
 		return -EINVAL;
+
+	fmt->mode = mode;
 	fmt->width = w;
 	fmt->height = h;
 	fmt->raw_stride = (w * 5 / 4 + 63) & ~63U;
@@ -70,7 +93,7 @@ static inline void set_image(const struct bps_format *size, struct sdm_image *im
 	img->plane[0].buf_stride = stride;
 	img->plane[0].buf_height = size->height;
 	if (fmt == IMAGE_FORMAT_MIPI_10) {
-		img->info.bayer_order = FIRST_PIXEL_B;
+		img->info.bayer_order = size->mode->order;
 	} else {
 		img->plane[1].buf_stride = stride;
 		img->plane[1].buf_height = size->height / 2;

@@ -406,8 +406,8 @@ static int process_bps(struct icp *s, u32 handle, u32 cdm, u32 seq)
 	int ret;
 
 	s->phase = "bps-frame";
-	if (cdm > regions[CDM].size ||
-	    cdm < (fmt->width == 640 ? 17216 : fmt->width == 2016 ? 41216 : 77216))
+	/* Require the tested CONFIG_IO budget before submitting stripes. */
+	if (cdm > regions[CDM].size || cdm < fmt->mode->cdm_bytes)
 		return -EPROTO;
 	bps_setup(s->buf[CONFIG_BUF].cpu, cdm, seq, fmt, b->imports ? seq - 1 : 0);
 	if (!b->imports) {
@@ -432,7 +432,8 @@ static int process_bps(struct icp *s, u32 handle, u32 cdm, u32 seq)
 		s->frames++;
 		return 0;
 	}
-	result = b->out + (seq - 1) * fmt->p010_bytes;
+	/* Synthetic frames are checked immediately and share one output. */
+	result = b->out + (b->in ? seq - 1 : 0) * fmt->p010_bytes;
 	if (memchr_inv(out + fmt->p010_bytes, 0xa5, PAGE_SIZE))
 		return -EOVERFLOW;
 	memcpy(result, out, fmt->p010_bytes);
@@ -702,20 +703,23 @@ static ssize_t run_store(struct device *dev, struct device_attribute *attr,
 			 const char *buf, size_t count)
 {
 	struct batch batch = {0};
-	bool full = sysfs_streq(buf, "full");
-	bool binned = sysfs_streq(buf, "binned");
-	bool test = sysfs_streq(buf, "frame") || full || binned;
+	const struct bps_mode *mode = &bps_modes[0];
 	int ret;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	ret = select_format(&batch.fmt, full ? 4032 : binned ? 2016 : 640,
-			    full ? 3024 : binned ? 1512 : 480, 1);
+	for (unsigned int i = 0; i < ARRAY_SIZE(bps_modes); ++i) {
+		if (sysfs_streq(buf, bps_modes[i].test)) {
+			mode = &bps_modes[i];
+			batch.count = 2; /* gray ramp and colour bars */
+			break;
+		}
+	}
+	ret = select_format(&batch.fmt, mode->width, mode->height, 1);
 	if (ret)
 		return ret;
-	if (test) {
-		batch.count = 2;
-		batch.out = vmalloc(batch.count * batch.fmt.p010_bytes);
+	if (batch.count) {
+		batch.out = vmalloc(batch.fmt.p010_bytes);
 		if (!batch.out)
 			return -ENOMEM;
 	}

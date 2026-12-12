@@ -804,6 +804,18 @@ config VIDEO_S5C73M3
 	  This is a V4L2 sensor driver for Samsung S5C73M3
 	  8 Mpixel camera.
 
+config VIDEO_S5K_SIRIUS
+	tristate "Samsung S5K2T7SP and S5K5E8YX sensors"
+	default m if VIDEO_QCOM_SIRIUS_ICP && VIDEO_IMX363
+	select V4L2_CCI_I2C
+	select FW_LOADER
+	help
+	  V4L2 support for the Samsung S5K2T7SP and S5K5E8YX RAW10
+	  sensors found on the Xiaomi Mi 8 SE. The S5K2T7SP requires
+	  its sensor patch from the original vendor partition.
+
+	  If built as a module it will be called s5k-sirius.
+
 config VIDEO_S5K3M5
 	tristate "Samsung S5K3M5 sensor support"
 	select V4L2_CCI_I2C

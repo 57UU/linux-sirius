@@ -356,7 +356,7 @@
 		regulator-max-microvolt = <1050000>;
 	};
 
-	/* Camera: rear main Sony IMX363 (12MP) */
+	/* The IMX363 and S5K5E8YX share both rear camera regulators. */
 	/* VANA 2.8V, enable via GPIO 8, input PM660L BOB */
 	cam_rear_vana_ldo: cam-rear-vana-ldo-regulator {
 		compatible = "regulator-fixed";
@@ -387,6 +387,32 @@
 
 		pinctrl-0 = <&cam_rear_vdig_default>;
 		pinctrl-names = "default";
+	};
+
+	cam_front_vana: cam-front-vana-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_front_vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		startup-delay-us = <233>;
+		vin-supply = <&vreg_bob>;
+		gpios = <&pm660l_gpios 3 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_front_vana_default>;
+	};
+
+	cam_front_vdig: cam-front-vdig-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_front_vdig";
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1050000>;
+		startup-delay-us = <135>;
+		vin-supply = <&vreg_s6a_0p87>;
+		gpios = <&pm660l_gpios 4 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_front_vdig_default>;
 	};
 
 	tp_vddio_vreg: tp-vddio-regulator {
@@ -796,6 +822,22 @@
 				remote-endpoint = <&cam_rear_main_endpoint>;
 			};
 		};
+
+		port@1 {
+			camss_endpoint1: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1>;
+				remote-endpoint = <&cam_rear_aux_endpoint>;
+			};
+		};
+
+		port@2 {
+			camss_endpoint2: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&cam_front_endpoint>;
+			};
+		};
 	};
 };
 
@@ -837,6 +879,60 @@
 				data-lanes = <0 1 2 3>;
 				link-frequencies = /bits/ 64 <321000000 636000000>;
 				remote-endpoint = <&camss_endpoint0>;
+			};
+		};
+	};
+};
+
+&cci_i2c1 {
+	camera@18 {
+		compatible = "samsung,s5k5e8yx";
+		reg = <0x18>;
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <24000000>;
+		reset-gpios = <&tlmm 23 GPIO_ACTIVE_LOW>;
+
+		vdda-supply = <&cam_rear_vana_ldo>;
+		vddd-supply = <&cam_rear_vdig_ldo>;
+		vddio-supply = <&vreg_l14a_1p8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk3_default &cam_rear_aux_default>;
+
+		rotation = <270>;
+		orientation = <1>;
+
+		port {
+			cam_rear_aux_endpoint: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <418000000>;
+				remote-endpoint = <&camss_endpoint1>;
+			};
+		};
+	};
+
+	camera@2d {
+		compatible = "samsung,s5k2t7sp";
+		reg = <0x2d>;
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <24000000>;
+		reset-gpios = <&tlmm 9 GPIO_ACTIVE_LOW>;
+
+		vdda-supply = <&cam_front_vana>;
+		vddd-supply = <&cam_front_vdig>;
+		vddio-supply = <&vreg_l14a_1p8>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk2_default &cam_front_default>;
+
+		rotation = <90>;
+		orientation = <0>;
+
+		port {
+			cam_front_endpoint: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <840000000 279000000>;
+				remote-endpoint = <&camss_endpoint2>;
 			};
 		};
 	};
@@ -1121,6 +1217,20 @@
 };
 
 &pm660l_gpios {
+	cam_front_vana_default: cam-front-vana-default-state {
+		pins = "gpio3";
+		function = "normal";
+		power-source = <0>;
+		output-low;
+	};
+
+	cam_front_vdig_default: cam-front-vdig-default-state {
+		pins = "gpio4";
+		function = "normal";
+		power-source = <0>;
+		output-low;
+	};
+
 	vol_up_pin: vol-up-state {
 		pins = "gpio7";
 		function = "normal";
@@ -1293,7 +1403,7 @@
 		drive-strength = <2>;
 	};
 
-	/* Camera power enables and reset (rear main IMX363) */
+	/* Camera power enables and resets */
 	cam_rear_vana_default: cam-rear-vana-default-state {
 		pins = "gpio8";
 		function = "gpio";
@@ -1315,6 +1425,20 @@
 			drive-strength = <2>;
 			bias-disable;
 		};
+	};
+
+	cam_rear_aux_default: cam-rear-aux-default-state {
+		pins = "gpio23";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_default: cam-front-default-state {
+		pins = "gpio9";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	/* Camera MCLK0 (GPIO 13) */

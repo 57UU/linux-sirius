@@ -17,7 +17,7 @@
 #define SLOT_SPAN   0x08000000U
 #define STRIPE_WIDTH 320U
 #define FETCH_PAD 64U
-#define MAX_STRIPES 12
+#define MAX_STRIPES 15
 #define REG_OFF 0x7000
 struct span { uint16_t first, last; };
 struct sdm_mnds_1d {
@@ -74,6 +74,7 @@ static_assert(sizeof(struct bps_iq) == 684, "BPS IQ");
 static_assert(sizeof(struct bps_pass) == 180, "BPS pass");
 static_assert(sizeof(struct bps_stripe) == 348, "BPS stripe");
 static_assert(sizeof(struct bps_stripes) == 376 + 348 * MAX_STRIPES, "BPS stripes");
+static_assert(STRIPE_OFF + sizeof(struct bps_stripes) <= IQ_OFF, "stripe table fits");
 
 static inline void full_crop(struct sdm_modules *m, u32 size)
 {
@@ -135,10 +136,7 @@ static inline void bps_setup(void *config, u32 cdm_bytes, u32 seq,
 	struct bps_pass *p = &str->pass[0];
 	struct bps_iq *iq = (void *)((u8 *)config + IQ_OFF);
 	struct bps_frame_process_data *d = &f->data;
-	/* The firmware sizes CDM for 2, 6 and 12 stripes. At full width
-	 * 13 stripes would exceed its reported 77216-byte budget.
-	 */
-	u32 count = size->width == 640 ? 2 : size->width == 2016 ? 6 : 12;
+	u32 count = size->mode->stripes;
 	u32 wide = (size->width - count * STRIPE_WIDTH) / 64;
 	u32 origin = 0;
 
@@ -192,17 +190,18 @@ static inline void bps_setup(void *config, u32 cdm_bytes, u32 seq,
 	iq->full_clamp[1] = iq->full_clamp[3] = 1023;
 }
 
-/* Repeating gray steps, then blue/green/red/gray bars on a BGGR mosaic.
+/* Repeating gray steps, then blue/green/red/gray bars on the sensor mosaic.
  * The 192-pixel bars extend across the 320-pixel stripe boundaries.
  */
 static inline void raw_pattern(u8 *buf, const struct bps_format *size, bool colors)
 {
 	for (u32 y = 0; y < size->height; ++y) {
 		u8 *row = buf + y * size->raw_stride;
+		u32 phase = (y & 1) ^ (size->mode->order == FIRST_PIXEL_GR);
 
 		for (u32 x = 0; x < size->width; x += 4) {
 			for (u32 k = 0; k < 4; ++k) {
-				u32 site = (y & 1) + (k & 1);
+				u32 site = phase + (k & 1);
 
 				row[k] = colors ? (site == x / 192 % 4 ? 208 : 16) :
 					  16 + (x / 64 % 10) * 24;
