@@ -520,10 +520,22 @@ int hfi_session_process_buf(struct venus_inst *inst, struct hfi_frame_data *fd)
 	if (test_bit(0, &inst->core->sys_error))
 		return -EIO;
 
-	if (fd->buffer_type == HFI_BUFFER_INPUT)
+	if (fd->buffer_type == HFI_BUFFER_INPUT) {
+		/*
+		 * On SDM670/710, a NULL STOP buffer can lose HEVC LAST or
+		 * crash the VP9 firmware. Keep real queued buffers untouched
+		 * and give the synthetic input a tag outside the vb2 indices.
+		 */
+		if ((fd->flags & HFI_BUFFERFLAG_EOS) && !fd->device_addr &&
+		    !fd->filled_len && inst->core->eos_addr) {
+			fd->device_addr = inst->core->eos_addr;
+			fd->alloc_len = PAGE_SIZE;
+			fd->clnt_data = U32_MAX;
+		}
 		return ops->session_etb(inst, fd);
-	else if (fd->buffer_type == HFI_BUFFER_OUTPUT ||
-		 fd->buffer_type == HFI_BUFFER_OUTPUT2)
+	}
+	if (fd->buffer_type == HFI_BUFFER_OUTPUT ||
+	    fd->buffer_type == HFI_BUFFER_OUTPUT2)
 		return ops->session_ftb(inst, fd);
 
 	return -EINVAL;
