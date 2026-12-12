@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_QCOM_SIRIUS_ICP
+	tristate "Qualcomm Titan 170 camera image co-processor on Xiaomi Sirius"
+	depends on ARCH_QCOM && ARM64 && OF && ARM_SMMU
+	depends on INTERCONNECT && PM_GENERIC_DOMAINS
+	select DMA_SHARED_BUFFER
+	select FW_LOADER
+	help
+	  Enable the SDM710 camera image co-processor (ICP) on the Xiaomi
+	  Mi 8 SE. Its Bayer processing subsystem converts RAW10 to P010
+	  offline. The /dev/sirius-bps interface accepts DMA-BUFs from
+	  CAMSS or the system DMA heap. Sensor capture uses the separate
+	  Qualcomm CAMSS driver.
+
+	  Processing requires the stock qcom/sdm710/sirius/CAMERA_ICP.elf
+	  firmware. To build as a module, choose M here. The module will
+	  be called sirius_icp.
