@@ -399,16 +399,20 @@ void hci_uart_unregister_device(struct hci_uart *hu)
 	cancel_work_sync(&hu->init_ready);
 	if (test_bit(HCI_UART_REGISTERED, &hu->flags))
 		hci_unregister_dev(hdev);
-	hci_free_dev(hdev);
 
 	cancel_work_sync(&hu->write_work);
 
+	/* Protocol close may remove entries under hdev->debugfs. Keep the
+	 * device reference until those entries and the UART are gone.
+	 */
 	hu->proto->close(hu);
 
 	if (test_bit(HCI_UART_PROTO_READY, &hu->flags)) {
 		clear_bit(HCI_UART_PROTO_READY, &hu->flags);
 		serdev_device_close(hu->serdev);
 	}
+	hu->hdev = NULL;
+	hci_free_dev(hdev);
 	percpu_free_rwsem(&hu->proto_lock);
 }
 EXPORT_SYMBOL_GPL(hci_uart_unregister_device);
