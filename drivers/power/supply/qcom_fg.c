@@ -116,6 +116,7 @@ struct qcom_fg_chip {
 	struct notifier_block nb;
 
 	struct power_supply *batt_psy;
+	struct power_supply_desc batt_desc;
 	struct power_supply_battery_info *batt_info;
 	struct power_supply *chg_psy;
 	int status;
@@ -877,6 +878,9 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_TEMP_MAX,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MIN,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
+	/* Keep the optional charger-backed properties at the end. */
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static int qcom_fg_get_property(struct power_supply *psy,
@@ -889,6 +893,9 @@ static int qcom_fg_get_property(struct power_supply *psy,
 	dev_dbg(chip->dev, "Getting property: %d", psp);
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return power_supply_get_property(chip->chg_psy, psp, val);
 	case POWER_SUPPLY_PROP_STATUS:
 		/* Get status from charger if available */
 		if (chip->chg_psy &&
@@ -967,11 +974,31 @@ static int qcom_fg_get_property(struct power_supply *psy,
 	return ret;
 }
 
+static int qcom_fg_property_is_writeable(struct power_supply *psy,
+					 enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
+}
+
+static int qcom_fg_set_property(struct power_supply *psy,
+				enum power_supply_property psp,
+				const union power_supply_propval *val)
+{
+	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
+
+	if (!qcom_fg_property_is_writeable(psy, psp))
+		return -EINVAL;
+
+	/* The charger owns validation, hysteresis, JEITA and notifications. */
+	return power_supply_set_property(chip->chg_psy, psp, val);
+}
+
 static const struct power_supply_desc batt_psy_desc = {
 	.name = "qcom-battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = qcom_fg_props,
-	.num_properties = ARRAY_SIZE(qcom_fg_props),
+	.num_properties = ARRAY_SIZE(qcom_fg_props) - 2,
 	.get_property = qcom_fg_get_property,
 };
 
@@ -1460,11 +1487,28 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	/* UPower probes the battery's attributes as soon as it appears. */
+	chip->batt_desc = batt_psy_desc;
+	if (device_property_present(chip->dev, "power-supplies")) {
+		chip->chg_psy = devm_power_supply_get_by_reference(chip->dev,
+								   "power-supplies");
+		if (IS_ERR_OR_NULL(chip->chg_psy))
+			return dev_err_probe(chip->dev, chip->chg_psy ?
+					     PTR_ERR(chip->chg_psy) : -EPROBE_DEFER,
+					     "Failed to get charger supply\n");
+
+		if (of_device_is_compatible(chip->chg_psy->dev.of_node, "qcom,pm660-charger")) {
+			chip->batt_desc.num_properties = ARRAY_SIZE(qcom_fg_props);
+			chip->batt_desc.set_property = qcom_fg_set_property;
+			chip->batt_desc.property_is_writeable = qcom_fg_property_is_writeable;
+		}
+	}
+
 	supply_config.drv_data = chip;
 	supply_config.fwnode = pdev->dev.fwnode;
 
 	chip->batt_psy = devm_power_supply_register(chip->dev,
-			&batt_psy_desc, &supply_config);
+			&chip->batt_desc, &supply_config);
 	if (IS_ERR(chip->batt_psy)) {
 		if (PTR_ERR(chip->batt_psy) != -EPROBE_DEFER)
 			dev_err(&pdev->dev, "Failed to register battery\n");
@@ -1585,15 +1629,6 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* Optional: Get charger power supply for status checking */
-	chip->chg_psy = power_supply_get_by_reference(chip->dev->fwnode,
-							"power-supplies");
-	if (IS_ERR(chip->chg_psy)) {
-		ret = PTR_ERR(chip->chg_psy);
-		dev_warn(chip->dev, "Failed to get charger supply: %d\n", ret);
-		chip->chg_psy = NULL;
-	}
-
 	if (chip->chg_psy) {
 		INIT_DELAYED_WORK(&chip->status_changed_work,
 			qcom_fg_status_changed_worker);
@@ -1613,6 +1648,11 @@ static int qcom_fg_probe(struct platform_device *pdev)
 static void qcom_fg_remove(struct platform_device *pdev)
 {
 	struct qcom_fg_chip *chip = platform_get_drvdata(pdev);
+
+	if (chip->chg_psy) {
+		power_supply_unreg_notifier(&chip->nb);
+		cancel_delayed_work_sync(&chip->status_changed_work);
+	}
 
 	if (chip->num_profiles)
 		cancel_delayed_work_sync(&chip->profile_load_work);
