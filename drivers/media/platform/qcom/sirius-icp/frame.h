@@ -103,22 +103,57 @@ struct bps_program {
 
 static_assert(sizeof(struct bps_program) == 32, "one CDM range");
 
-/* Signed 13-bit Q10 G,B,R coefficients, output offset and 10-bit clamp.
- * Unity WB, full-range BT.601 matrix. No IMX363-specific calibration.
- */
-#define CST_PAIR(g, b) (((g) & 8191U) | (((b) & 8191U) << 16))
-#define CST_COEFF(c) ((c) & 8191U)
+static inline bool valid_ccm(const int *rgb)
+{
+	for (unsigned int i = 0; i < 9; i += 3) {
+		int sum = 0;
 
-static inline void program_color(void *config)
+		for (unsigned int j = i; j < i + 3; j++) {
+			if (rgb[j] < -3072 || rgb[j] > 3072)
+				return false;
+			sum += rgb[j];
+		}
+		if (sum < 1008 || sum > 1040)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Fuse the sensor CCM into the full-range BT.601 conversion. Both
+ * matrices use Q10. The hardware consumes signed 13-bit G,B,R fields.
+ * Even the largest valid input gives |coefficient| <= 3072.
+ */
+static inline void program_color(void *config, const int *rgb)
 {
 	struct bps_program *list = (void *)((u8 *)config + PROGRAM_OFF);
-	static const u32 reg[] = {
+	static const int yuv[3][3] = {
+		{ 306, 601, 117 }, { -173, -339, 512 }, { 512, -429, -83 },
+	};
+	u32 reg[] = {
 		0x03000004, 0x2868, 0x04000400, 0x400, 0, 0,
 		0x0300000c, 0x3468,
-		CST_PAIR(601, 117), CST_COEFF(306), 0, 1023U << 16,
-		CST_PAIR(-339, 512), CST_COEFF(-173), 512U << 16, 1023U << 16,
-		CST_PAIR(-429, -83), CST_COEFF(512), 512U << 16, 1023U << 16,
+		0, 0, 0, 1023U << 16,
+		0, 0, 512U << 16, 1023U << 16,
+		0, 0, 512U << 16, 1023U << 16,
 	};
+
+	for (unsigned int i = 0; i < 3; i++) {
+		u32 row[3];
+
+		for (unsigned int j = 0; j < 3; j++) {
+			int val = yuv[i][j];
+
+			if (rgb) {
+				val = yuv[i][0] * rgb[j] + yuv[i][1] * rgb[3 + j] +
+				      yuv[i][2] * rgb[6 + j];
+				val = (val + (val < 0 ? -512 : 512)) / 1024;
+			}
+			row[j] = val & 8191U;
+		}
+		reg[8 + i * 4] = row[1] | (row[2] << 16);
+		reg[9 + i * 4] = row[0];
+	}
 
 	*list = (struct bps_program) {
 		.count = 1, .base = CONFIG_IOVA + REG_OFF,
@@ -129,7 +164,7 @@ static inline void program_color(void *config)
 }
 
 static inline void bps_setup(void *config, u32 cdm_bytes, u32 seq,
-			     const struct bps_format *size, u32 slot)
+			     const struct bps_format *size, u32 slot, const int *rgb)
 {
 	struct bps_frame *f = (void *)((u8 *)config + FRAME_OFF);
 	struct bps_stripes *str = (void *)((u8 *)config + STRIPE_OFF);
@@ -153,7 +188,7 @@ static inline void bps_setup(void *config, u32 cdm_bytes, u32 seq,
 	d->iq_settings_addr = CONFIG_IOVA + IQ_OFF;
 	d->strip_lib_out_addr = CONFIG_IOVA + STRIPE_OFF;
 	d->cdm_prog_addr = CONFIG_IOVA + PROGRAM_OFF;
-	program_color(config);
+	program_color(config, rgb);
 	d->request_id = seq;
 	f->cookie[0] = seq;
 

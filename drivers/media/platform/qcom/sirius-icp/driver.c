@@ -25,6 +25,7 @@
 #include <linux/slab.h>
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include "dmabuf.h"
 
 enum { FW, QTABLE, CMD, MSG, DEBUG_Q, SFR, HEAP, TRACE, CONFIG_BUF, CDM, RAW, PROCESSED, NBUF };
@@ -59,6 +60,8 @@ struct batch {
 	struct bps_format fmt;
 	u8 *in, *out;
 	struct bps_imports *imports;
+	const int *ccm;
+	struct file *stream;
 	u32 count;
 };
 
@@ -94,6 +97,14 @@ struct icp {
 	bool config, bps;
 	struct batch *batch;
 	struct miscdevice misc;
+	/* A single opt-in session, owned by an open file description. No
+	 * userspace pointers or stack-backed batch data survive the ioctl. */
+	struct file *owner;
+	struct bps_imports pinned;
+	struct bps_format format;
+	u32 handle, cdm;
+	unsigned long expires;
+	struct delayed_work idle;
 	u64 frame_us;
 	u32 dma_frames;
 	u32 frames;
@@ -105,13 +116,12 @@ struct icp {
  * then invalidate that context once before returning ANY page. This
  * avoids a register access per 4 KiB leaf on the Snapdragon SMMU.
  */
-static void unmap_all(struct icp *s)
+static void unmap_all(struct icp *s, struct bps_imports *images, u32 frames)
 {
 	struct iommu_domain *domain = s->domain;
-	struct bps_imports *images = s->batch->imports;
 	struct iommu_iotlb_gather gather;
 	bool grouped = !domain->is_iommupt && domain->ops->flush_iotlb_all;
-	u32 count = images ? 2 * s->batch->count : 0;
+	u32 count = images ? 2 * frames : 0;
 	bool dirty = false;
 
 	iommu_iotlb_gather_init(&gather);
@@ -392,7 +402,7 @@ static void fw_errors(struct icp *s)
 	}
 }
 
-static int process_bps(struct icp *s, u32 handle, u32 cdm, u32 seq)
+static int process_bps(struct icp *s, u32 handle, u32 cdm, u32 seq, u32 slot)
 {
 	u32 cmd[] = { 40, HFI_CMD_IPEBPS_ASYNC_COMMAND_INDIRECT,
 		HFI_IPEBPS_CMD_OPCODE_BPS_FRAME_PROCESS, 1, 0, seq, 0, 1,
@@ -409,7 +419,7 @@ static int process_bps(struct icp *s, u32 handle, u32 cdm, u32 seq)
 	/* Require the tested CONFIG_IO budget before submitting stripes. */
 	if (cdm > regions[CDM].size || cdm < fmt->mode->cdm_bytes)
 		return -EPROTO;
-	bps_setup(s->buf[CONFIG_BUF].cpu, cdm, seq, fmt, b->imports ? seq - 1 : 0);
+	bps_setup(s->buf[CONFIG_BUF].cpu, cdm, seq, fmt, slot, b->ccm);
 	if (!b->imports) {
 		if (b->in)
 			memcpy(in, b->in + (seq - 1) * fmt->raw_bytes, fmt->raw_bytes);
@@ -472,8 +482,9 @@ static int configure(struct icp *s, u32 type, u32 handle)
 	if (bps && s->bps) {
 		u32 cdm = s->reply[9];
 
+		s->cdm = cdm;
 		for (u32 seq = 1; seq <= s->batch->count; ++seq) {
-			ret = process_bps(s, handle, cdm, seq);
+			ret = process_bps(s, handle, cdm, seq, s->batch->imports ? seq - 1 : 0);
 			if (ret)
 				return ret;
 		}
@@ -481,12 +492,26 @@ static int configure(struct icp *s, u32 type, u32 handle)
 	return 0;
 }
 
+static int destroy_session(struct icp *s, u32 type, u32 handle)
+{
+	u32 destroy[] = { 44, HFI_CMD_IPEBPS_ASYNC_COMMAND_DIRECT,
+		type == HFI_IPEBPS_HANDLE_TYPE_BPS ? HFI_IPEBPS_CMD_OPCODE_BPS_DESTROY :
+			HFI_IPEBPS_CMD_OPCODE_IPE_DESTROY, type, 0, 0, 0, 1, handle, 0, 0 };
+	int ret;
+
+	s->phase = "destroy";
+	ret = command(s, destroy, sizeof(destroy), HFI_MSG_IPEBPS_ASYNC_COMMAND_DIRECT_ACK, 32);
+	if (ret)
+		return ret;
+	if (s->reply[2] != destroy[2] || s->reply[3] != type || s->reply[7])
+		return -EREMOTEIO;
+	s->closed++;
+	return 0;
+}
+
 static int check_session(struct icp *s, u32 type)
 {
 	u32 create[] = { 28, HFI_CMD_IPEBPS_CREATE_HANDLE, type, type, 0, 0, 0 };
-	u32 destroy[] = { 44, HFI_CMD_IPEBPS_ASYNC_COMMAND_DIRECT,
-		type == HFI_IPEBPS_HANDLE_TYPE_BPS ? HFI_IPEBPS_CMD_OPCODE_BPS_DESTROY :
-			HFI_IPEBPS_CMD_OPCODE_IPE_DESTROY, type, 0, 0, 0, 1, 0, 0, 0 };
 	int ret;
 
 	s->phase = "create";
@@ -496,20 +521,15 @@ static int check_session(struct icp *s, u32 type)
 	if (s->reply[2] || s->reply[4] != type || s->reply[5])
 		return -EREMOTEIO;
 	s->opened++;
-	destroy[8] = s->reply[3];
+	s->handle = s->reply[3];
 	if (s->config) {
-		ret = configure(s, type, destroy[8]);
+		ret = configure(s, type, s->handle);
 		if (ret)
 			return ret;
 	}
-	s->phase = "destroy";
-	ret = command(s, destroy, sizeof(destroy), HFI_MSG_IPEBPS_ASYNC_COMMAND_DIRECT_ACK, 32);
-	if (ret)
-		return ret;
-	if (s->reply[2] != destroy[2] || s->reply[3] != type || s->reply[7])
-		return -EREMOTEIO;
-	s->closed++;
-	return 0;
+	if (s->batch->stream)
+		return 0;
+	return destroy_session(s, type, s->handle);
 }
 
 static int transact(struct icp *s, bool sessions)
@@ -604,17 +624,87 @@ static void stop_cpu(struct icp *s)
 	s->msg_write = READ_ONCE(t->q_hdr[Q_MSG].qhdr_write_idx);
 }
 
+/* All session transitions are serialized with normal jobs and removal. */
+static void end_stream(struct icp *s, int error)
+{
+	lockdep_assert_held(&s->lock);
+	if (!s->owner)
+		return;
+
+	cancel_delayed_work(&s->idle);
+	if (!error)
+		error = destroy_session(s, HFI_IPEBPS_HANDLE_TYPE_BPS, s->handle);
+	stop_cpu(s);
+	if (error)
+		fw_errors(s);
+	power_down(s);
+	unmap_all(s, &s->pinned, 1);
+	release_mem(s);
+	bps_import_detach(&s->pinned);
+	bps_import_put(&s->pinned);
+	memset(&s->pinned, 0, sizeof(s->pinned));
+	s->owner = NULL;
+	s->result = error;
+	s->phase = error ? "stream-error" : "complete";
+}
+
+static void stream_idle(struct work_struct *work)
+{
+	struct icp *s = container_of(to_delayed_work(work), struct icp, idle);
+
+	mutex_lock(&s->lock);
+	/* A previously queued timeout may have raced a new frame. */
+	if (s->owner && time_after_eq(jiffies, s->expires))
+		end_stream(s, 0);
+	mutex_unlock(&s->lock);
+}
+
+static void arm_idle(struct icp *s)
+{
+	unsigned long delay = msecs_to_jiffies(1500);
+
+	s->expires = jiffies + delay;
+	mod_delayed_work(system_wq, &s->idle, delay);
+	s->phase = "stream";
+	s->result = 0;
+}
+
+static int next_frame(struct icp *s, struct batch *batch)
+{
+	int ret;
+
+	if (s->owner != batch->stream)
+		return -EBUSY;
+	if (batch->fmt.mode != s->format.mode ||
+	    batch->fmt.raw_stride != s->format.raw_stride ||
+	    batch->imports->plane[0].buf != s->pinned.plane[0].buf ||
+	    batch->imports->plane[1].buf != s->pinned.plane[1].buf)
+		return -EINVAL;
+
+	/* The same input/output buffers are pinned. Every submission still
+	 * checks the descriptors, fences and CCM. Only the cookie advances.
+	 */
+	s->batch = batch;
+	ret = process_bps(s, s->handle, s->cdm, s->frames + 1, 0);
+	s->batch = NULL;
+	if (ret)
+		end_stream(s, ret);
+	else
+		arm_idle(s);
+	return ret;
+}
+
 static ssize_t report_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct icp *s = dev_get_drvdata(dev);
 	int n;
 
 	mutex_lock(&s->lock);
-	n = sysfs_emit(buf, "phase=%s result=%d caps=%#x hw=%#x fw=%#x init=%#x irq=%#x irqs=%u msg=%#x cmd_r=%u msg_w=%u pings=%u opened=%u closed=%u config=%u frames=%u frame_us=%llu dma_frames=%u\n",
+	n = sysfs_emit(buf, "phase=%s result=%d caps=%#x hw=%#x fw=%#x init=%#x irq=%#x irqs=%u msg=%#x cmd_r=%u msg_w=%u pings=%u opened=%u closed=%u config=%u frames=%u frame_us=%llu dma_frames=%u stream=%u\n",
 		       s->phase, s->result, s->caps, s->hw, s->ver, s->init_response,
-		       s->irq_status, s->irqs, s->last_msg, s->cmd_read,
+		       READ_ONCE(s->irq_status), READ_ONCE(s->irqs), s->last_msg, s->cmd_read,
 		       s->msg_write, s->pings, s->opened, s->closed, s->configured, s->frames,
-		       s->frame_us, s->dma_frames);
+		       s->frame_us, s->dma_frames, !!s->owner);
 	mutex_unlock(&s->lock);
 	return n;
 }
@@ -633,11 +723,20 @@ static int run_icp(struct device *dev, const char *buf, struct batch *batch)
 
 	if (!memory && !power && !sessions && !sysfs_streq(buf, "ping"))
 		return -EINVAL;
-	if (!capable(CAP_SYS_ADMIN))
+	/* Entry points check access. Only a validated single colour frame
+	 * may be submitted by an ordinary camera client.
+	 */
+	if (!(batch->imports && batch->ccm && batch->count == 1) &&
+	    !capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (!mutex_trylock(&s->lock))
 		return -EBUSY;
 
+	if (s->owner) {
+		ret = next_frame(s, batch);
+		mutex_unlock(&s->lock);
+		return ret;
+	}
 	begin = ktime_get();
 	s->bps = bps;
 	s->batch = batch;
@@ -667,6 +766,19 @@ static int run_icp(struct device *dev, const char *buf, struct batch *batch)
 	if (!power) {
 		enable_irq(s->irq);
 		ret = transact(s, sessions);
+		if (!ret && batch->stream) {
+			/* Move the mapped attachments and their references out of
+			 * this ioctl. Its bps_import_put() now has nothing to drop.
+			 */
+			s->pinned = *batch->imports;
+			memset(batch->imports, 0, sizeof(*batch->imports));
+			s->format = batch->fmt;
+			s->owner = batch->stream;
+			s->batch = NULL;
+			arm_idle(s);
+			mutex_unlock(&s->lock);
+			return 0;
+		}
 		processed = ktime_get();
 		stop_cpu(s);
 		if (ret)
@@ -675,7 +787,7 @@ static int run_icp(struct device *dev, const char *buf, struct batch *batch)
 	power_down(s);
 	down = ktime_get();
 release:
-	unmap_all(s);
+	unmap_all(s, batch->imports, batch->count);
 	release_mem(s);
 	freed = ktime_get();
 	if (batch->imports)
@@ -733,19 +845,29 @@ static int bps_open(struct inode *inode, struct file *file)
 {
 	struct miscdevice *m = file->private_data;
 
-	if (!capable(CAP_SYS_ADMIN))
-		return -EPERM;
 	file->private_data = get_device(m->parent);
 	return nonseekable_open(inode, file);
 }
 
+static struct platform_driver icp_driver;
+
 static int bps_release(struct inode *inode, struct file *file)
 {
-	put_device(file->private_data);
+	struct device *dev = file->private_data;
+	struct icp *s;
+
+	device_lock(dev);
+	s = dev_get_drvdata(dev);
+	if (dev->driver == &icp_driver.driver && s) {
+		mutex_lock(&s->lock);
+		if (s->owner == file)
+			end_stream(s, 0);
+		mutex_unlock(&s->lock);
+	}
+	device_unlock(dev);
+	put_device(dev);
 	return 0;
 }
-
-static struct platform_driver icp_driver;
 
 static int submit_batch(struct device *dev, struct batch *batch)
 {
@@ -761,20 +883,32 @@ static int submit_batch(struct device *dev, struct batch *batch)
 	return ret;
 }
 
-static int submit_dmabuf(struct device *dev, void __user *arg)
+static int submit_dmabuf(struct device *dev, void __user *arg, bool color, struct file *stream)
 {
-	struct sirius_bps_dmabuf req;
+	struct sirius_bps_color params;
+	const struct sirius_bps_dmabuf *req = &params.buffers;
 	struct bps_imports imports = {};
-	struct batch batch = { .imports = &imports };
+	struct batch batch = { .imports = &imports, .stream = stream };
 	int ret;
 
-	if (copy_from_user(&req, arg, sizeof(req)))
+	if (copy_from_user(&params, arg, color ? sizeof(params) : sizeof(*req)))
 		return -EFAULT;
-	ret = select_dma_format(&batch.fmt, req.width, req.height, req.count, req.raw_stride);
+	if (stream && (req->count != 1 || req->width == 640))
+		return -EINVAL;
+	if (color) {
+		if ((req->count != 1 || req->width == 640) && !capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		if (!valid_ccm(params.rgb_q10))
+			return -EINVAL;
+		batch.ccm = params.rgb_q10;
+	}
+	ret = select_dma_format(&batch.fmt, req->width, req->height, req->count, req->raw_stride);
 	if (ret)
 		return ret;
-	batch.count = req.count;
-	ret = bps_import_get(&imports, &req, &batch.fmt);
+	batch.count = req->count;
+	ret = bps_import_get(&imports, req, &batch.fmt);
+	if (!ret && stream && strcmp(imports.plane[0].buf->exp_name, "system"))
+		ret = -EOPNOTSUPP;
 	if (!ret)
 		ret = submit_batch(dev, &batch);
 	bps_import_put(&imports);
@@ -789,10 +923,16 @@ static long bps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	size_t bytes;
 	int ret;
 
+	if (cmd == SIRIUS_BPS_COLOR || cmd == SIRIUS_BPS_STREAM_COLOR) {
+		if (!(file->f_mode & FMODE_WRITE))
+			return -EACCES;
+		return submit_dmabuf(dev, (void __user *)arg, true,
+				     cmd == SIRIUS_BPS_STREAM_COLOR ? file : NULL);
+	}
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (cmd == SIRIUS_BPS_DMABUF)
-		return submit_dmabuf(dev, (void __user *)arg);
+		return submit_dmabuf(dev, (void __user *)arg, false, NULL);
 	if (cmd != SIRIUS_BPS_PROCESS)
 		return -ENOTTY;
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
@@ -929,6 +1069,7 @@ static int icp_probe(struct platform_device *pdev)
 	s->dev = dev;
 	s->phase = "idle";
 	mutex_init(&s->lock);
+	INIT_DELAYED_WORK(&s->idle, stream_idle);
 	init_completion(&s->done);
 	platform_set_drvdata(pdev, s);
 	s->base = devm_platform_ioremap_resource_byname(pdev, "sierra");
@@ -987,6 +1128,26 @@ static int icp_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int icp_suspend(struct device *dev)
+{
+	struct icp *s = dev_get_drvdata(dev);
+
+	mutex_lock(&s->lock);
+	end_stream(s, 0);
+	mutex_unlock(&s->lock);
+	return 0;
+}
+
+static void icp_stop(struct platform_device *pdev)
+{
+	struct icp *s = platform_get_drvdata(pdev);
+
+	icp_suspend(&pdev->dev);
+	cancel_delayed_work_sync(&s->idle);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(icp_pm, icp_suspend, NULL);
+
 static const struct of_device_id icp_match[] = {
 	{ .compatible = "qcom,sdm670-sirius-icp" },
 	{}
@@ -997,9 +1158,12 @@ static struct platform_driver icp_driver = {
 		.name = "sirius-icp",
 		.of_match_table = icp_match,
 		.dev_groups = icp_groups,
+		.pm = pm_sleep_ptr(&icp_pm),
 	},
 	.driver_managed_dma = true,
 	.probe = icp_probe,
+	.remove = icp_stop,
+	.shutdown = icp_stop,
 };
 module_platform_driver(icp_driver);
 MODULE_LICENSE("GPL");

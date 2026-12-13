@@ -6,6 +6,7 @@
 #include "../frame.h"
 #include <linux/sirius_bps.h>
 
+static_assert(SIRIUS_BPS_COLOR == 0x40545303, "colour ioctl number");
 static_assert(sizeof(struct sirius_bps_dmabuf) == 48, "DMA-BUF UAPI");
 static_assert(SIRIUS_BPS_DMABUF == 0x40305302, "fd ioctl number");
 static_assert(sizeof(struct sirius_bps_batch) == 32, "batch UAPI");
@@ -56,7 +57,7 @@ static void geometry(u32 w, u32 h, u32 n, u32 stripes, u32 cdm)
 	struct sdm_bps_config *cfg = (void *)config;
 	assert(cfg->image[BPS_INPUT_IMAGE].plane[0].buf_stride == fmt.raw_stride);
 	assert(cfg->image[BPS_OUTPUT_IMAGE_FULL].plane[1].buf_height == h / 2);
-	bps_setup(config, cdm, 42, &fmt, 0);
+	bps_setup(config, cdm, 42, &fmt, 0, NULL);
 	struct bps_frame *f = (void *)(config + FRAME_OFF);
 	struct bps_stripes *str = (void *)(config + STRIPE_OFF);
 	struct bps_pass *p = &str->pass[0];
@@ -102,7 +103,7 @@ static void geometry(u32 w, u32 h, u32 n, u32 stripes, u32 cdm)
 	assert(!select_dma_format(&fmt, w, h, 1, stride));
 	assert(fmt.raw_bytes == h * stride);
 	for (u32 i = 0; i < SIRIUS_BPS_MAX_FDS; ++i) {
-		bps_setup(config, cdm, i + 1, &fmt, i);
+		bps_setup(config, cdm, i + 1, &fmt, i, NULL);
 		u32 raw_addr = RAW_BASE + i * SLOT_SPAN;
 		u32 p010_addr = P010_BASE + i * SLOT_SPAN;
 		assert(f->data.buffers[BPS_INPUT_IMAGE].buf_ptr[0] == raw_addr);
@@ -116,7 +117,27 @@ static void geometry(u32 w, u32 h, u32 n, u32 stripes, u32 cdm)
 	printf("Geometry %ux%u, %u stripes: passed\n", w, h, stripes);
 }
 
+static void color_matrix(void)
+{
+	u8 *buf = calloc(65536, 1);
+	u32 *reg;
+	int swap_rb[9] = { 0, 0, 1024, 0, 1024, 0, 1024, 0, 0 };
 
+	assert(buf && valid_ccm(swap_rb));
+	reg = (void *)(buf + REG_OFF);
+	program_color(buf, swap_rb);
+	assert(reg[8] == (601 | (306 << 16)) && reg[9] == 117);
+	assert(reg[12] == ((-339 & 8191U) | ((-173 & 8191U) << 16)));
+	assert(reg[13] == 512);
+	program_color(buf, NULL);
+	assert(reg[8] == (601 | (117 << 16)) && reg[9] == 306);
+	swap_rb[0] = 17;
+	assert(!valid_ccm(swap_rb));
+	swap_rb[0] = 3073;
+	swap_rb[1] = -3073;
+	assert(!valid_ccm(swap_rb));
+	free(buf);
+}
 
 int main(int argc, char **argv)
 {
@@ -126,6 +147,7 @@ int main(int argc, char **argv)
 	size_t size;
 	u8 *file, *img = malloc(FW_LEN);
 	assert(img && (argc == 1 || argc == 2));
+	color_matrix();
 	geometry(640, 480, 8, 2, 17216);
 	geometry(2016, 1512, 4, 6, 41216);
 	geometry(4032, 3024, 1, 12, 77216);
