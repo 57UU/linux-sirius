@@ -850,12 +850,22 @@ static int s5k_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot get sensor supplies\n");
 
-	ret = s5k_power_on(dev);
-	if (ret)
-		return dev_err_probe(dev, ret, "power on failed\n");
+	/* The first front sensor transaction can time out during coldplug.
+	 * CCI resets the master on timeout. Retry once with a fresh sensor
+	 * reset so a transient failure doesn't block the whole CAMSS graph.
+	 */
+	for (i = 0; i < 2; i++) {
+		ret = s5k_power_on(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "power on failed\n");
 
-	ret = cci_read(sensor->map, S5K_CHIP_ID, &id, NULL);
-	s5k_power_off(dev);
+		ret = cci_read(sensor->map, S5K_CHIP_ID, &id, NULL);
+		s5k_power_off(dev);
+		if (ret != -ETIMEDOUT || sensor->info != &s5k2t7sp || i)
+			break;
+		dev_warn(dev, "front sensor ID timed out, retrying\n");
+		msleep(20);
+	}
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot read sensor ID\n");
 	if (id != sensor->info->chip_id)
