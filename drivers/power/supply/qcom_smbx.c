@@ -16,6 +16,7 @@
 #include <linux/kstrtox.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/of.h>
@@ -25,6 +26,8 @@
 #include <linux/types.h>
 #include <linux/workqueue.h>
 #include <linux/thermal.h>
+
+#include "qcom_smbx_charge.h"
 
 /* clang-format off */
 #define BATTERY_CHARGER_STATUS_1			0x06
@@ -412,6 +415,12 @@ struct smb_init_register {
  * @regmap:		Register map
  * @batt_info:		Battery data from DT
  * @initial_charge_enable: Charging enable state before hardware setup
+ * @charge_lock: Serializes threshold, temperature and charge current changes
+ * @battery_nb: Fuel gauge change notification
+ * @charge_start: Resume threshold in percent, or zero for automatic
+ * @charge_end: Stop threshold in percent, or 100 for normal charging
+ * @charge_held: Capacity hysteresis latch, independent of temperature
+ * @charge_settled_work: Refresh the fuel gauge after charging resumes
  * @status_change_work: Worker to handle plug/unplug events
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
@@ -438,6 +447,13 @@ struct smb_chip {
 	bool wakeup_enabled;
 	bool typec_managed_icl;
 
+	struct mutex charge_lock;
+	struct notifier_block battery_nb;
+	struct delayed_work charge_settled_work;
+	int charge_start;
+	int charge_end;
+	bool charge_held;
+
 	struct thermal_zone_device *batt_tz;
 	struct delayed_work jeita_work;
 	int jeita_idx;
@@ -463,6 +479,8 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
@@ -535,6 +553,11 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 	if (!usb_online) {
 		*val = POWER_SUPPLY_STATUS_DISCHARGING;
 		return rc;
+	}
+
+	if (READ_ONCE(chip->charge_held)) {
+		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
 	}
 
 	rc = regmap_bulk_read(chip->regmap,
@@ -736,6 +759,12 @@ static int smb_get_property(struct power_supply *psy,
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = READ_ONCE(chip->charge_start);
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		val->intval = READ_ONCE(chip->charge_end);
+		return 0;
 	case POWER_SUPPLY_PROP_MANUFACTURER:
 		val->strval = "Qualcomm";
 		return 0;
@@ -764,6 +793,9 @@ static int smb_get_property(struct power_supply *psy,
 	}
 }
 
+static int smb_set_threshold(struct smb_chip *chip,
+			     enum power_supply_property psp, int value);
+
 static int smb_set_property(struct power_supply *psy,
 			     enum power_supply_property psp,
 			     const union power_supply_propval *val)
@@ -772,6 +804,10 @@ static int smb_set_property(struct power_supply *psy,
 	int ret;
 
 	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		ret = smb_set_threshold(chip, psp, val->intval);
+		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		ret = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
 					 USBIN_SUSPEND_BIT, !val->intval);
@@ -814,6 +850,8 @@ static int smb_property_is_writable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		return 1;
 	default:
 		return 0;
@@ -1043,54 +1081,183 @@ static int smb_jeita_pick(int temp_mc, int cur)
 	return idx;
 }
 
-static void smb_jeita_work(struct work_struct *work)
+static int smb_read_capacity(void)
 {
-	struct smb_chip *chip = container_of(work, struct smb_chip,
-					     jeita_work.work);
-	int temp_mc = 0, idx, rc;
+	union power_supply_propval val;
+	struct power_supply *battery;
+	int rc;
 
+	/* The fuel gauge depends on this charger and can probe later. */
+	battery = power_supply_get_by_name("qcom-battery");
+	if (!battery)
+		return -ENODEV;
+
+	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_CAPACITY, &val);
+	power_supply_put(battery);
+	return rc ? rc : val.intval;
+}
+
+static int smb_read_temp(struct smb_chip *chip, int *temp_mc)
+{
 	if (!chip->batt_tz) {
 		chip->batt_tz = thermal_zone_get_zone_by_name("qcom-battery");
 		if (IS_ERR(chip->batt_tz)) {
 			chip->batt_tz = NULL;
-			goto resched;
+			return -ENODEV;
 		}
 	}
 
-	rc = thermal_zone_get_temp(chip->batt_tz, &temp_mc);
-	if (rc)
-		goto resched;
+	return thermal_zone_get_temp(chip->batt_tz, temp_mc);
+}
 
-	idx = smb_jeita_pick(temp_mc, chip->jeita_idx);
-	if (idx == chip->jeita_idx)
-		goto resched;
+static int smb_set_fcc(struct smb_chip *chip, int idx, unsigned long state)
+{
+	u32 ua = chip->cdev_fcc_max - state * chip->cdev_fcc_step;
 
-	if (idx < 0 || !smb_jeita_table[idx].fcc_ua) {
-		regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
-				   CHARGING_ENABLE_CMD_BIT, 0);
-		dev_info(chip->dev,
-			 "JEITA: charging stopped, battery %d mC\n", temp_mc);
-	} else {
-		if (chip->jeita_idx < 0 ||
-		    !smb_jeita_table[chip->jeita_idx].fcc_ua)
-			regmap_update_bits(chip->regmap,
-					   chip->base + CHARGING_ENABLE_CMD,
-					   CHARGING_ENABLE_CMD_BIT,
-					   CHARGING_ENABLE_CMD_BIT);
+	if (idx >= 0)
+		ua = min(ua, smb_jeita_table[idx].fcc_ua);
+	return regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
+			    ua / CURRENT_SCALE_FACTOR);
+}
 
-		regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-			     smb_jeita_table[idx].fcc_ua / CURRENT_SCALE_FACTOR);
-		dev_info(chip->dev,
-			 "JEITA: battery %d mC, charge current %u mA\n",
-			 temp_mc, smb_jeita_table[idx].fcc_ua / 1000);
+static void smb_charge_settled_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     charge_settled_work.work);
+
+	power_supply_changed(chip->chg_psy);
+}
+
+/*
+ * Both policies share CHARGING_ENABLE_CMD. A temperature transition must
+ * never override a capacity hold, nor may clearing a limit bypass JEITA.
+ * Leave USBIN, the system power path and the TCPM contract untouched.
+ */
+static int smb_update_charging(struct smb_chip *chip, int start, int end)
+{
+	int idx = chip->jeita_idx, temp_mc, capacity, rc;
+	bool enable, held;
+
+	lockdep_assert_held(&chip->charge_lock);
+	capacity = end == 100 ? -ENODATA : smb_read_capacity();
+	held = smb_should_hold(start, end, capacity, chip->charge_held);
+	rc = smb_read_temp(chip, &temp_mc);
+	if (!rc)
+		idx = smb_jeita_pick(temp_mc, chip->jeita_idx);
+	else if (chip->charge_held && !held)
+		return rc; /* Never restart without a valid temperature. */
+
+	if (idx == chip->jeita_idx && held == chip->charge_held)
+		return 0;
+
+	enable = !held && idx >= 0 && smb_jeita_table[idx].fcc_ua;
+	if (enable) {
+		rc = smb_set_fcc(chip, idx, chip->cooling_state);
+		if (rc)
+			return rc;
 	}
 
-	chip->jeita_idx = idx;
+	rc = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+				CHARGING_ENABLE_CMD_BIT,
+				enable ? CHARGING_ENABLE_CMD_BIT : 0);
+	if (rc)
+		return rc;
 
-resched:
+	if (idx != chip->jeita_idx)
+		dev_info(chip->dev, "JEITA: battery %d mC, charge ceiling %u mA\n",
+			 temp_mc, idx < 0 ? 0 : smb_jeita_table[idx].fcc_ua / 1000);
+	/* PM660 can still report DISABLE_CHARGE for several hundred ms.
+	 * Refresh the cached gauge status without rerunning USB detection.
+	 */
+	if (enable && chip->charge_held)
+		mod_delayed_work(system_dfl_wq, &chip->charge_settled_work,
+				 msecs_to_jiffies(1500));
+	chip->jeita_idx = idx;
+	WRITE_ONCE(chip->charge_held, held);
+	return 0;
+}
+
+static int smb_set_threshold(struct smb_chip *chip,
+			     enum power_supply_property psp, int value)
+{
+	int start, end, rc;
+
+	guard(mutex)(&chip->charge_lock);
+	start = chip->charge_start;
+	end = chip->charge_end;
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
+		start = value;
+	else
+		end = value;
+	if (!smb_thresholds_valid(start, end))
+		return -EINVAL;
+
+	rc = smb_update_charging(chip, start, end);
+	if (rc)
+		return rc;
+
+	WRITE_ONCE(chip->charge_start, start);
+	WRITE_ONCE(chip->charge_end, end);
+	return 0;
+}
+
+static void smb_jeita_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(work, struct smb_chip,
+					     jeita_work.work);
+	bool changed;
+	int rc;
+
+	scoped_guard(mutex, &chip->charge_lock) {
+		bool held = chip->charge_held;
+		int idx = chip->jeita_idx;
+
+		rc = smb_update_charging(chip, chip->charge_start, chip->charge_end);
+		changed = held != chip->charge_held || idx != chip->jeita_idx;
+	}
+	if (rc)
+		dev_err_ratelimited(chip->dev, "Charge policy update failed: %d\n", rc);
+	if (changed)
+		power_supply_changed(chip->chg_psy);
+
 	queue_delayed_work(system_dfl_wq, &chip->jeita_work,
 			   msecs_to_jiffies(SMB_JEITA_POLL_MS));
 }
+
+/* React to SOC delta and profile-ready events, keeping the periodic fallback. */
+static int smb_battery_changed(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct smb_chip *chip = container_of(nb, struct smb_chip, battery_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && READ_ONCE(chip->charge_end) < 100 &&
+	    !strcmp(psy->desc->name, "qcom-battery"))
+		mod_delayed_work(system_dfl_wq, &chip->jeita_work, 0);
+
+	return NOTIFY_OK;
+}
+
+static void smb_unregister_battery_notifier(void *data)
+{
+	struct smb_chip *chip = data;
+
+	power_supply_unreg_notifier(&chip->battery_nb);
+}
+
+static ssize_t charge_limit_active_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(dev_to_psy(dev));
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->charge_held));
+}
+static DEVICE_ATTR_RO(charge_limit_active);
+
+static struct attribute *smb_charge_attrs[] = {
+	&dev_attr_charge_limit_active.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(smb_charge);
 
 static int smb_thermal_get_max_state(struct thermal_cooling_device *cdev, unsigned long *max_state)
 {
@@ -1113,10 +1280,12 @@ static int smb_thermal_get_cur_state(struct thermal_cooling_device *cdev, unsign
 static int smb_thermal_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
 {
 	struct smb_chip *chip = cdev->devdata;
-	u32 current_ua = chip->cdev_fcc_max - state * chip->cdev_fcc_step;
+	int rc;
 
-	regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
-		     current_ua / CURRENT_SCALE_FACTOR);
+	guard(mutex)(&chip->charge_lock);
+	rc = smb_set_fcc(chip, chip->jeita_idx, state);
+	if (rc)
+		return rc;
 	chip->cooling_state = state;
 
 	return 0;
@@ -1439,6 +1608,11 @@ static int smb_probe(struct platform_device *pdev)
 				     "Couldn't get usbin_i IIO channel\n");
 	}
 
+	rc = devm_mutex_init(chip->dev, &chip->charge_lock);
+	if (rc)
+		return rc;
+	chip->charge_end = 100;
+	chip->jeita_idx = -2;
 	chip->cooling_state = 0;
 	chip->cdev_fcc_max = THERMAL_FCC_MAX;
 	chip->cdev_fcc_step = THERMAL_FCC_STEP;
@@ -1466,6 +1640,7 @@ static int smb_probe(struct platform_device *pdev)
 	if (rc < 0)
 		return rc;
 
+	supply_config.attr_grp = smb_charge_groups;
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 
@@ -1490,7 +1665,11 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to get battery info\n");
 
-	chip->jeita_idx = -2;
+	rc = devm_delayed_work_autocancel(chip->dev, &chip->charge_settled_work,
+					  smb_charge_settled_work);
+	if (rc)
+		return rc;
+
 	rc = devm_delayed_work_autocancel(chip->dev, &chip->jeita_work,
 					  smb_jeita_work);
 	if (rc)
@@ -1569,6 +1748,14 @@ skip_float_voltage:
 	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc, "Couldn't set wake irq\n");
+
+	chip->battery_nb.notifier_call = smb_battery_changed;
+	rc = power_supply_reg_notifier(&chip->battery_nb);
+	if (rc)
+		return rc;
+	rc = devm_add_action_or_reset(chip->dev, smb_unregister_battery_notifier, chip);
+	if (rc)
+		return rc;
 
 	devm_remove_action(chip->dev, smb_restore_charge_enable, chip);
 
