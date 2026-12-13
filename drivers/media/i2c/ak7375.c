@@ -5,6 +5,7 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <media/v4l2-ctrls.h>
@@ -49,6 +50,21 @@ static const struct ak73xx_chipdef ak7345_cdef = {
 	.ctrl_steps	= 16,
 	.ctrl_delay_us	= 1000,
 	.power_delay_us	= 20000,
+};
+
+/* Use the 10-bit position representation of the IMX363 II calibration. */
+static const struct ak73xx_chipdef ak7374_cdef = {
+	.reg_position	= 0x0,
+	.reg_cont	= 0x2,
+	.shift_pos	= 6,
+	.mode_active	= 0x0,
+	.mode_standby	= 0x40,
+	.has_standby	= true,
+	.focus_pos_max	= 1023,
+	.focus_steps	= 1,
+	.ctrl_steps	= 16,
+	.ctrl_delay_us	= 1000,
+	.power_delay_us	= 10000,
 };
 
 static const struct ak73xx_chipdef ak7375_cdef = {
@@ -118,12 +134,23 @@ static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
+	struct device *dev = dev_vcm->sd.dev;
+	int ret;
 
-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
-		return ak7375_i2c_write(dev_vcm, cdef->reg_position,
-					ctrl->val << cdef->shift_pos, 2);
+	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
+		return -EINVAL;
 
-	return -EINVAL;
+	/* The IMX363 stream owns the AK7374 power reference. While idle,
+	 * let V4L2 cache the requested position for the next resume.
+	 */
+	if (cdef == &ak7374_cdef && pm_runtime_get_if_in_use(dev) <= 0)
+		return 0;
+
+	ret = ak7375_i2c_write(dev_vcm, cdef->reg_position,
+			       ctrl->val << cdef->shift_pos, 2);
+	if (cdef == &ak7374_cdef)
+		pm_runtime_put(dev);
+	return ret;
 }
 
 static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
@@ -149,23 +176,35 @@ static const struct v4l2_subdev_internal_ops ak7375_int_ops = {
 
 static const struct v4l2_subdev_ops ak7375_ops = { };
 
-static void ak7375_subdev_cleanup(struct ak7375_device *ak7375_dev)
-{
-	v4l2_async_unregister_subdev(&ak7375_dev->sd);
-	v4l2_ctrl_handler_free(&ak7375_dev->ctrls_vcm);
-	media_entity_cleanup(&ak7375_dev->sd.entity);
-}
-
 static int ak7375_init_controls(struct ak7375_device *dev_vcm)
 {
 	struct v4l2_ctrl_handler *hdl = &dev_vcm->ctrls_vcm;
 	const struct v4l2_ctrl_ops *ops = &ak7375_vcm_ctrl_ops;
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
+	struct device *dev = dev_vcm->sd.dev;
+	u16 far = 0, near = cdef->focus_pos_max;
+	int ret;
+
+	if (device_property_match_string(dev, "nvmem-cell-names",
+					 "focus-range") >= 0) {
+		u32 raw = 0;
+
+		ret = nvmem_cell_read_u32(dev, "focus-range", &raw);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		raw = be32_to_cpu((__force __be32)raw);
+		far = raw >> 16;
+		near = raw & 0xffff;
+		if (ret || !far || far >= near || near > cdef->focus_pos_max) {
+			dev_warn(dev, "invalid focus calibration, disabling actuator\n");
+			far = 0;
+			near = 0;
+		}
+	}
 
 	v4l2_ctrl_handler_init(hdl, 1);
-
 	dev_vcm->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
-		0, cdef->focus_pos_max, cdef->focus_steps, 0);
+					  far, near, cdef->focus_steps, far);
 
 	if (hdl->error)
 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
@@ -200,8 +239,12 @@ static int ak7375_probe(struct i2c_client *client)
 	}
 
 	v4l2_i2c_subdev_init(&ak7375_dev->sd, client, &ak7375_ops);
+	if (ak7375_dev->cdef == &ak7374_cdef)
+		v4l2_i2c_subdev_set_name(&ak7375_dev->sd, client, "ak7374", NULL);
 	ak7375_dev->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-	ak7375_dev->sd.internal_ops = &ak7375_int_ops;
+	/* libcamera keeps the lens descriptor open just to enumerate it. */
+	if (ak7375_dev->cdef != &ak7374_cdef)
+		ak7375_dev->sd.internal_ops = &ak7375_int_ops;
 	ak7375_dev->sd.entity.function = MEDIA_ENT_F_LENS;
 
 	ret = ak7375_init_controls(ak7375_dev);
@@ -212,13 +255,13 @@ static int ak7375_probe(struct i2c_client *client)
 	if (ret < 0)
 		goto err_cleanup;
 
-	ret = v4l2_async_register_subdev(&ak7375_dev->sd);
-	if (ret < 0)
-		goto err_cleanup;
-
-	pm_runtime_set_active(&client->dev);
+	/* The supplies are off until the first open or sensor stream. */
 	pm_runtime_enable(&client->dev);
-	pm_runtime_idle(&client->dev);
+	ret = v4l2_async_register_subdev(&ak7375_dev->sd);
+	if (ret < 0) {
+		pm_runtime_disable(&client->dev);
+		goto err_cleanup;
+	}
 
 	return 0;
 
@@ -229,14 +272,20 @@ err_cleanup:
 	return ret;
 }
 
+static int ak7375_vcm_suspend(struct device *dev);
+
 static void ak7375_remove(struct i2c_client *client)
 {
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
 
-	ak7375_subdev_cleanup(ak7375_dev);
+	v4l2_async_unregister_subdev(sd);
 	pm_runtime_disable(&client->dev);
+	if (!pm_runtime_status_suspended(&client->dev))
+		ak7375_vcm_suspend(&client->dev);
 	pm_runtime_set_suspended(&client->dev);
+	v4l2_ctrl_handler_free(&ak7375_dev->ctrls_vcm);
+	media_entity_cleanup(&sd->entity);
 }
 
 /*
@@ -244,7 +293,7 @@ static void ak7375_remove(struct i2c_client *client)
  * The lens position is gradually moved in units of ctrl_steps,
  * to make the movements smoothly.
  */
-static int __maybe_unused ak7375_vcm_suspend(struct device *dev)
+static int ak7375_vcm_suspend(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ak7375_device *ak7375_dev = sd_to_ak7375_vcm(sd);
@@ -296,6 +345,8 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 
 	if (ak7375_dev->active)
 		return 0;
+	if (!ak7375_dev->focus->maximum)
+		return -ENODATA;
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(ak7375_supply_names),
 				    ak7375_dev->supplies);
@@ -309,7 +360,7 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 			       cdef->mode_active, 1);
 	if (ret) {
 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
-		return ret;
+		goto disable_supplies;
 	}
 
 	for (val = ak7375_dev->focus->val % cdef->ctrl_steps;
@@ -318,25 +369,29 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_position,
 				       val << cdef->shift_pos, 2);
 		if (ret)
-			dev_err_ratelimited(dev, "%s I2C failure: %d\n",
-						__func__, ret);
+			goto disable_supplies;
 		usleep_range(cdef->ctrl_delay_us, cdef->ctrl_delay_us + 10);
 	}
 
 	ak7375_dev->active = true;
-
 	return 0;
+
+disable_supplies:
+	regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
+			       ak7375_dev->supplies);
+	return ret;
 }
 
 static const struct of_device_id ak7375_of_table[] = {
 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
+	{ .compatible = "asahi-kasei,ak7374", .data = &ak7374_cdef, },
 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, ak7375_of_table);
 
 static const struct dev_pm_ops ak7375_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(ak7375_vcm_suspend, ak7375_vcm_resume, NULL)
 };
 
@@ -353,5 +408,5 @@ module_i2c_driver(ak7375_i2c_driver);
 
 MODULE_AUTHOR("Tianshu Qiu <tian.shu.qiu@intel.com>");
 MODULE_AUTHOR("Bingbu Cao <bingbu.cao@intel.com>");
-MODULE_DESCRIPTION("AK7375 VCM driver");
+MODULE_DESCRIPTION("AK7345, AK7374 and AK7375 VCM driver");
 MODULE_LICENSE("GPL v2");

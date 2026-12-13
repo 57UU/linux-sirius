@@ -356,6 +356,19 @@
 		regulator-max-microvolt = <1050000>;
 	};
 
+	cam_rear_vaf: regulator-cam-rear-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_rear_vaf";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		startup-delay-us = <100>;
+		gpio = <&tlmm 27 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_bob>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_rear_vaf_default>;
+	};
+
 	/* The IMX363 and S5K5E8YX share both rear camera regulators. */
 	/* VANA 2.8V, enable via GPIO 8, input PM660L BOB */
 	cam_rear_vana_ldo: cam-rear-vana-ldo-regulator {
@@ -850,9 +863,24 @@
 };
 
 &cci_i2c0 {
+	/* OFILM IMX363 II. Module 0x20 uses a different actuator. */
+	cam_rear_vcm: camera-lens@c {
+		compatible = "asahi-kasei,ak7374";
+		reg = <0x0c>;
+		vdd-supply = <&cam_rear_vaf>;
+		vio-supply = <&vreg_l14a_1p8>;
+		nvmem-cells = <&rear_focus_range>;
+		nvmem-cell-names = "focus-range";
+	};
+
 	camera@10 {
 		compatible = "sony,imx363";
 		reg = <0x10>;
+
+		lens-focus = <&cam_rear_vcm>;
+		nvmem-cells = <&rear_module_id>;
+		nvmem-cell-names = "module-id";
+		xiaomi,lens-module-id = <0x23>;
 
 		clocks = <&camcc CAM_CC_MCLK0_CLK>;
 		clock-names = "xvclk";
@@ -879,6 +907,28 @@
 				data-lanes = <0 1 2 3>;
 				link-frequencies = /bits/ 64 <321000000 636000000>;
 				remote-endpoint = <&camss_endpoint0>;
+			};
+		};
+	};
+
+	eeprom@54 {
+		compatible = "atmel,24c64";
+		reg = <0x54>;
+		label = "sirius-rear";
+		vcc-supply = <&vreg_l14a_1p8>;
+		read-only;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			rear_module_id: module-id@9 {
+				reg = <0x09 1>;
+			};
+
+			rear_focus_range: focus-range@44 {
+				reg = <0x44 4>;
 			};
 		};
 	};
@@ -935,6 +985,14 @@
 				remote-endpoint = <&camss_endpoint2>;
 			};
 		};
+	};
+
+	eeprom@51 {
+		compatible = "atmel,24c64";
+		reg = <0x51>;
+		label = "sirius-front";
+		vcc-supply = <&vreg_l14a_1p8>;
+		read-only;
 	};
 };
 
@@ -1413,6 +1471,13 @@
 
 	cam_rear_vdig_default: cam-rear-vdig-default-state {
 		pins = "gpio29";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_rear_vaf_default: cam-rear-vaf-default-state {
+		pins = "gpio27";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;

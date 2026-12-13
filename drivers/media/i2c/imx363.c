@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <media/v4l2-cci.h>
@@ -109,7 +110,7 @@
 #define IMX363_REG_Y_EVN_INC                      CCI_REG8(0x0385)
 #define IMX363_REG_Y_ODD_INC                      CCI_REG8(0x0387)
 #define IMX363_REG_BINNING_MODE                   CCI_REG8(0x0900)
-#define IMX363_REG_BINNING_TYPE_V                 CCI_REG8(0x0901)
+#define IMX363_REG_BINNING_TYPE                   CCI_REG8(0x0901)
 #define IMX363_REG_FORCE_FD_SUM                   CCI_REG8(0x300d)
 #define IMX363_REG_DIG_CROP_X_OFFSET              CCI_REG16(0x0408)
 #define IMX363_REG_DIG_CROP_Y_OFFSET              CCI_REG16(0x040a)
@@ -324,7 +325,6 @@ static const struct cci_reg_sequence mode_common_regs[] = {
 
 static const struct cci_reg_sequence mode_4032x3024_regs[] = {
 	// {IMX363_REG_BINNING_MODE, 0},
-	// {IMX363_REG_BINNING_TYPE_V, 0x11},
 	// // {IMX363_REG_SCALE_MODE, 1},
 	// // {IMX363_REG_SCALE_M, 64},
 	// {IMX363_REG_X_ADD_STA, 0}, // analog cropping
@@ -511,11 +511,7 @@ static const struct imx363_mode supported_modes[] = {
 		},
 	},
 	{
-		/*
-		 * 2x2 平均合并模式（2016x1512）。
-		 * PPL / VTS / link freq 与全分辨率完全相同，只是把 BINNING_MODE
-		 * 打开并把输出尺寸减半，所以帧率不变、每帧 CSI 数据量降到 1/4。
-		 */
+		/* Full field of view, 2x2 binning with unchanged line timing. */
 		.width = 2016,
 		.height = 1512,
 		.vts_def = IMX363_VTS_30FPS,
@@ -558,6 +554,8 @@ struct imx363 {
 	unsigned int csi2_flags;
 
 	struct gpio_desc *reset_gpio;
+	bool use_module_lens;
+	struct device *active_lens;
 
 	/*
 	 * Mutex for serialized access:
@@ -938,17 +936,21 @@ static int imx363_start_streaming(struct imx363 *imx363)
 		return ret;
 	}
 
-	/*
-	 * 2x2 binning 模式：mode_4032x3024_regs 里 BINNING_MODE 固定为 0，
-	 * 这里按当前模式打开 binning 并把输出尺寸改成 2016x1512。
-	 * 0x0901 (BINNING_TYPE_V) 在共用表里已经是 0x11（2x2 平均）。
+	/* Each nibble of 0x0901 specifies one binning factor. Leaving
+	 * 0x11 from the full mode just crops the top left quarter.
+	 * Keep the digital crop at the full post-binning dimensions.
 	 */
 	if (imx363->cur_mode->width == 2016) {
-		ret = cci_write(imx363->regmap, IMX363_REG_BINNING_MODE, 1, NULL);
-		if (!ret)
-			ret = cci_write(imx363->regmap, IMX363_REG_X_OUT_SIZE, 2016, NULL);
-		if (!ret)
-			ret = cci_write(imx363->regmap, IMX363_REG_Y_OUT_SIZE, 1512, NULL);
+		const struct imx363_mode *mode = imx363->cur_mode;
+
+		cci_write(imx363->regmap, IMX363_REG_BINNING_MODE, 1, &ret);
+		cci_write(imx363->regmap, IMX363_REG_BINNING_TYPE, 0x22, &ret);
+		cci_write(imx363->regmap, IMX363_REG_DIG_CROP_IMAGE_WIDTH,
+			  mode->width, &ret);
+		cci_write(imx363->regmap, IMX363_REG_DIG_CROP_IMAGE_HEIGHT,
+			  mode->height, &ret);
+		cci_write(imx363->regmap, IMX363_REG_X_OUT_SIZE, mode->width, &ret);
+		cci_write(imx363->regmap, IMX363_REG_Y_OUT_SIZE, mode->height, &ret);
 		if (ret) {
 			dev_err(&client->dev, "%s failed to enable binning mode\n", __func__);
 			return ret;
@@ -1033,6 +1035,40 @@ static int imx363_power_off(struct device *dev)
 	return 0;
 }
 
+/* Keep the calibrated position even for a RAW client without a lens fd. */
+static void imx363_lens_get(struct imx363 *sensor)
+{
+	struct fwnode_handle *ref;
+	struct i2c_client *lens;
+
+	if (!sensor->use_module_lens || sensor->active_lens)
+		return;
+
+	ref = fwnode_find_reference(dev_fwnode(sensor->sd.dev), "lens-focus", 0);
+	if (IS_ERR(ref))
+		return;
+	lens = i2c_find_device_by_fwnode(ref);
+	fwnode_handle_put(ref);
+	if (!lens)
+		return;
+
+	if (pm_runtime_resume_and_get(&lens->dev) < 0) {
+		dev_warn_ratelimited(sensor->sd.dev, "Lens unavailable during capture\n");
+		put_device(&lens->dev);
+		return;
+	}
+	sensor->active_lens = &lens->dev;
+}
+
+static void imx363_lens_put(struct imx363 *sensor)
+{
+	if (sensor->active_lens) {
+		pm_runtime_put_sync(sensor->active_lens);
+		put_device(sensor->active_lens);
+		sensor->active_lens = NULL;
+	}
+}
+
 static int imx363_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct imx363 *imx363 = to_imx363(sd);
@@ -1050,11 +1086,13 @@ static int imx363_set_stream(struct v4l2_subdev *sd, int enable)
 		 * Apply default & customized values
 		 * and then start streaming.
 		 */
+		imx363_lens_get(imx363);
 		ret = imx363_start_streaming(imx363);
 		if (ret)
 			goto err_rpm_put;
 	} else {
 		imx363_stop_streaming(imx363);
+		imx363_lens_put(imx363);
 		pm_runtime_put(&client->dev);
 	}
 
@@ -1063,6 +1101,7 @@ static int imx363_set_stream(struct v4l2_subdev *sd, int enable)
 	return ret;
 
 err_rpm_put:
+	imx363_lens_put(imx363);
 	pm_runtime_put(&client->dev);
 err_unlock:
 	mutex_unlock(&imx363->mutex);
@@ -1243,6 +1282,31 @@ static int imx363_get_regulators(struct imx363 *imx363,
 				    IMX363_NUM_SUPPLIES, imx363->supplies);
 }
 
+static int imx363_register_sensor(struct imx363 *sensor)
+{
+	struct device *dev = sensor->sd.dev;
+	u32 expected;
+	u8 id;
+	int ret;
+
+	/* Sirius also ships with a BU64748 on a different CCI address. */
+	if (!device_property_read_u32(dev, "xiaomi,lens-module-id", &expected)) {
+		if (!IS_ENABLED(CONFIG_VIDEO_AK7375) || !IS_ENABLED(CONFIG_EEPROM_AT24))
+			return v4l2_async_register_subdev(&sensor->sd);
+
+		ret = nvmem_cell_read_u8(dev, "module-id", &id);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		if (ret || id != expected) {
+			dev_info(dev, "No matching lens module, using fixed focus\n");
+			return v4l2_async_register_subdev(&sensor->sd);
+		}
+		sensor->use_module_lens = true;
+	}
+
+	return v4l2_async_register_subdev_sensor(&sensor->sd);
+}
+
 static int imx363_probe(struct i2c_client *client)
 {
 	struct imx363 *imx363;
@@ -1381,7 +1445,7 @@ static int imx363_probe(struct i2c_client *client)
 	if (ret)
 		goto error_handler_free;
 
-	ret = v4l2_async_register_subdev_sensor(&imx363->sd);
+	ret = imx363_register_sensor(imx363);
 	if (ret < 0)
 		goto error_media_entity;
 
@@ -1413,6 +1477,7 @@ static void imx363_remove(struct i2c_client *client)
 	struct imx363 *imx363 = to_imx363(sd);
 
 	v4l2_async_unregister_subdev(sd);
+	imx363_lens_put(imx363);
 	media_entity_cleanup(&sd->entity);
 	imx363_free_controls(imx363);
 
